@@ -532,7 +532,7 @@ fi
 # NO `if staged` GUARD, AND THAT IS THE POINT. The other gates here run when a
 # file of theirs is staged because their subject is in this tree. This one's
 # subject is HALF outside it: the declaration is here and its only reader is
-# `~/.claude/remote-build/bin/bx`, a machine-wide program that can rename a key
+# `~/.local/bin/bx`, a machine-wide program that can rename a key
 # or change a pattern without a single byte moving in this checkout. A trigger
 # that waited for `bx.toml` to be staged would never fire for
 # the half that actually rots.

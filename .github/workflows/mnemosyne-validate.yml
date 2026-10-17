@@ -436,7 +436,7 @@ jobs:
 
       # WHY `unread-declaration` IS NOT A STEP HERE, and why removing it was not
       # a deletion. It holds `bx.toml` against the program that
-      # READS it, and that program is `$HOME/.claude/remote-build/bin/bx` — a
+      # READS it, and that program is `$HOME/.local/bin/bx` — a
       # machine-wide binary this repository does not track and no job installs.
       # A runner has no such file, so this gate's only honest answer here is
       # exit 2, NO VERDICT, which is exactly what it printed on every push from

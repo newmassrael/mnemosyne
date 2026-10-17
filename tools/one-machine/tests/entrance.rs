@@ -82,7 +82,7 @@ fn run(repository: &Path, arguments: &[&str]) -> Output {
         // tree rather than removed, and that is the stronger of the two: every
         // case below hands this program a stub placement program explicitly, so
         // a case that ever stopped doing so would fall through to
-        // `~/.claude/remote-build/bin/bx` and reach THE REAL FLEET from a test.
+        // `~/.local/bin/bx` and reach THE REAL FLEET from a test.
         // Under a `HOME` with no such program it fails loudly instead.
         .env("HOME", repository)
         .output()

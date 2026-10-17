@@ -59,8 +59,9 @@ pub const DECLARATION: &str = "bx.toml";
 pub const EXTENSION_TABLE: &str = "ext";
 
 /// The default program: machine-wide, outside every checkout, which is the
-/// asymmetry this gate exists for.
-pub const PROGRAM_UNDER_HOME: &str = ".claude/remote-build/bin/bx";
+/// asymmetry this gate exists for. It is where bx's own installer puts the
+/// command (`tools/install`, a link to the installed release).
+pub const PROGRAM_UNDER_HOME: &str = ".local/bin/bx";
 
 /// The one declared key whose VALUE names things in THIS repository.
 ///

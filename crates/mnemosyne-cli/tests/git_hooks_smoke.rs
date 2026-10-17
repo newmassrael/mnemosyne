@@ -1213,7 +1213,7 @@ fn home_whose_program_answers(answer: Option<&str>) -> TempDir {
         // THE ANSWER IS DATA BESIDE THE PROGRAM, which is what lets the program
         // be a tracked file rather than one this test writes and then has the
         // hook run — `tests/stubs/bx-answering` finds it through `$0`.
-        let bin = home.path().join(".claude/remote-build/bin");
+        let bin = home.path().join(".local/bin");
         link_stub("bx-answering", &bin.join("bx"));
         fs::write(bin.join("answer"), format!("{answer}\n")).expect("the program's answer");
     }
@@ -3089,7 +3089,7 @@ const REACHES_A_MACHINE_AND_STILL_ASKS_ABOUT_THE_TREE: [(&str, &str); 6] = [
 /// could render a verdict where it was put. So "give it a job" and "give it a
 /// job that can only ever answer NO VERDICT" were the same answer, and
 /// `unread-declaration` was given the second one: it holds
-/// `bx.toml` against `$HOME/.claude/remote-build/bin/bx`, a
+/// `bx.toml` against `$HOME/.local/bin/bx`, a
 /// machine-wide binary this repository does not track and no job installs, so
 /// on a runner it exits 2 and said so on every push from that day.
 ///

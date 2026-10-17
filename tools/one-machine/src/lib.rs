@@ -63,8 +63,9 @@ pub const CLAIM: &str = "target/one-machine/claim";
 pub const DECLARATION: &str = "bx.toml";
 
 /// The placement program, machine-wide and outside every checkout — which is the
-/// asymmetry that makes it the right thing to ask rather than to copy.
-pub const PROGRAM_UNDER_HOME: &str = ".claude/remote-build/bin/bx";
+/// asymmetry that makes it the right thing to ask rather than to copy. It is
+/// where bx's own installer puts the command (`tools/install`).
+pub const PROGRAM_UNDER_HOME: &str = ".local/bin/bx";
 
 /// The script the dispatched machine runs, relative to a repository root.
 pub const CENSUS_SCRIPT: &str = "scripts/census-elsewhere.sh";
