@@ -23,7 +23,7 @@
 //!     nothing) rather than second-guessed, and its `BX_FLEET` seam is what
 //!     makes "a host that is busy" an argument instead of a wait.
 //!   * WHAT the census runs is the declaration's, `[commands] verify` in
-//!     `.claude/remote-build.toml` — the same value the laws that read every
+//!     `bx.toml` — the same value the laws that read every
 //!     cargo command this repository issues already have in their population.
 //!   * WHICH SYSCALLS the trace carries is the reader's, asked of
 //!     `outside-reach --trace-filter`. R1233 is the argument: the filter was one
@@ -58,8 +58,9 @@ use std::process::Command;
 /// without a collector is a defect this repository has already paid for once.
 pub const CLAIM: &str = "target/one-machine/claim";
 
-/// The declaration that says how this repository is verified on a build machine.
-pub const DECLARATION: &str = ".claude/remote-build.toml";
+/// The declaration that says how this repository is verified on a build machine:
+/// bx's, at the repository root.
+pub const DECLARATION: &str = "bx.toml";
 
 /// The placement program, machine-wide and outside every checkout — which is the
 /// asymmetry that makes it the right thing to ask rather than to copy.

@@ -43,7 +43,7 @@
 //!   this repository issues pins the lockfile it resolves, and four of the ones
 //!   that did not were in the hooks, where no gate's population reached.
 //! - **The build-machine declaration** — [`declared_build_commands`] reads
-//!   `[commands]` out of `.claude/remote-build.toml`. R1197 added it for the
+//!   `[commands]` out of `bx.toml`. R1197 added it for the
 //!   reason R1115 added the one above: three cargo commands were written there,
 //!   one of them the whole workspace suite, and no law reached any of them.
 //! - **Rust's own `.arg()` chains** — [`rust::cargo_commands`], the sixth place
@@ -2184,8 +2184,9 @@ pub fn script_cargo_commands(root: &Path) -> Vec<CargoCommand> {
     out
 }
 
-/// Where this repository declares how a build machine verifies it.
-pub const BUILD_DECLARATION: &str = ".claude/remote-build.toml";
+/// Where this repository declares how a build machine verifies it: bx's
+/// declaration, at the repository root.
+pub const BUILD_DECLARATION: &str = "bx.toml";
 
 /// Every cargo invocation this repository's build-machine declaration issues.
 ///

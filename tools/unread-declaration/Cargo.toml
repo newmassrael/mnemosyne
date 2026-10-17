@@ -1,7 +1,7 @@
 # unread-declaration — the gate for what this repository declares to a program
 # that lives outside it.
 #
-# `.claude/remote-build.toml` says how this repository is verified on a build
+# `bx.toml` says how this repository is verified on a build
 # machine: what to send, what the far side must have, and how much memory one of
 # its tasks takes. NOTHING IN THIS CHECKOUT PARSES IT. Its only reader is `bx`, a
 # machine-wide program under `~/.claude`, so a declaration that stops being read

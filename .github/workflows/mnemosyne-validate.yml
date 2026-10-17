@@ -435,7 +435,7 @@ jobs:
           --bin written-executable -- --workspace Cargo.toml
 
       # WHY `unread-declaration` IS NOT A STEP HERE, and why removing it was not
-      # a deletion. It holds `.claude/remote-build.toml` against the program that
+      # a deletion. It holds `bx.toml` against the program that
       # READS it, and that program is `$HOME/.claude/remote-build/bin/bx` — a
       # machine-wide binary this repository does not track and no job installs.
       # A runner has no such file, so this gate's only honest answer here is
@@ -572,7 +572,7 @@ jobs:
       # `actions/runner-images`' own Ubuntu 24.04 readme, where it appears in no
       # section. The census this job takes is what needs it, and
       # `tools/undeclared-requirement` requires a package CI installs to be
-      # named in `.claude/remote-build.toml`, which this one is.
+      # named in `bx.toml`, which this one is.
       #
       # R1276 — AND THIS IS NOW THE ONLY JOB IN THIS FILE THAT FETCHES FROM AN
       # ARCHIVE AT ALL, which is where the arc below lands. R1252 removed

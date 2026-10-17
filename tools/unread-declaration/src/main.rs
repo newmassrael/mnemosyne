@@ -124,6 +124,20 @@ fn main() -> ExitCode {
              `judged_test_runs`, which read the same file"
         );
     }
+    // `[ext.<project>]` IS NAMED APART, because the reason differs: those keys
+    // are declared to this repository's own tools and to no program of bx's, so
+    // the law has nothing to ask about them. Printed only when there are some —
+    // there is no hole here to keep visible, only keys a reader may have put in
+    // the wrong table.
+    if !report.extension.is_empty() {
+        println!(
+            "[unread-declaration] {} key(s) under `[{}.<project>]` are this repository's own and \
+             bx neither reads nor checks them, so the law does not apply: {}",
+            report.extension.len(),
+            unread_declaration::EXTENSION_TABLE,
+            report.extension.join(", "),
+        );
+    }
 
     // WHAT THE VALUE HALF LOOKED AT, COUNTED. The number is the finding that was
     // missed for a round: a token reaching four of twenty-three sweeps matches

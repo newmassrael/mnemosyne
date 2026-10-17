@@ -31,8 +31,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Where a repository's build-machine declaration lives, relative to its root.
-pub const DECLARATION: &str = ".claude/remote-build.toml";
+/// Where a repository's build-machine declaration lives, relative to its root:
+/// bx's declaration, `bx.toml`.
+pub const DECLARATION: &str = "bx.toml";
 
 /// The keys of that declaration which NAME something the far side must be given.
 ///

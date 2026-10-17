@@ -1,4 +1,4 @@
-//! The law: every key this repository declares in `.claude/remote-build.toml`
+//! The law: every key this repository declares in `bx.toml`
 //! is one the program that reads it reports reading, with the value the
 //! declaration gives — and every token of that value names something here.
 //!
@@ -34,17 +34,29 @@
 //!
 //! # What this cannot see, said rather than hidden
 //!
-//! A key inside a table is outside the program's namespace: it extracts
-//! top-level keys only, and `[commands]` is read by the skill that drives the
-//! program rather than by the program. Those keys are COUNTED AND NAMED in the
-//! report and are not judged. A count that is printed is a hole somebody can
-//! close; a key silently skipped is a hole that reads as a clean check.
+//! A key inside a table is outside the namespace of the program asked here:
+//! `--explain-declaration` reports top-level keys only, and `[commands]` is read
+//! by `provision`, which drives the program, rather than by the program. Those
+//! keys are COUNTED AND NAMED in the report and are not judged. A count that is
+//! printed is a hole somebody can close; a key silently skipped is a hole that
+//! reads as a clean check.
+//!
+//! A key under `[ext.<project>]` is a different case and is reported apart. The
+//! format leaves that table to each project's own tools, and bx neither reads nor
+//! checks it, so it is declared to no program this law could ask: the law does
+//! not apply to it, which is not a limit of this reader. It is still NAMED, so
+//! that a key written there by mistake for one bx reads is visible as unread.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Where a repository's declaration lives, relative to its root.
-pub const DECLARATION: &str = ".claude/remote-build.toml";
+/// Where a repository's declaration lives, relative to its root: bx's
+/// declaration, `bx.toml`.
+pub const DECLARATION: &str = "bx.toml";
+
+/// The table the declaration format leaves to each project's own tools
+/// (`[ext.<project>]`), which bx neither reads nor checks.
+pub const EXTENSION_TABLE: &str = "ext";
 
 /// The default program: machine-wide, outside every checkout, which is the
 /// asymmetry this gate exists for.
@@ -202,6 +214,10 @@ pub struct Report {
     /// Keys inside a table, by their dotted name: counted, named, and not
     /// judged, because the program's namespace is the top level only.
     pub tabled: Vec<String>,
+    /// Keys under `[ext.<project>]`, by their dotted name: declared to this
+    /// repository's own tools and to no program of bx's, so outside the law
+    /// rather than outside this reader.
+    pub extension: Vec<String>,
     /// Every key the program can read at all.
     pub program_keys: Vec<String>,
     /// What each token of the value half reaches here, counted rather than
@@ -346,26 +362,53 @@ pub fn judge_values(
     Ok((reach, sweeps.len(), findings))
 }
 
-/// Split a declaration into the keys the program could read and the keys inside
-/// tables, which it cannot.
+/// A declaration split by who its keys are declared to.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Split {
+    /// Top-level keys: the program's namespace, where the law applies.
+    pub top_level: Vec<Declared>,
+    /// Keys inside any other table, by dotted name: counted, not judged.
+    pub tabled: Vec<String>,
+    /// Keys under [`EXTENSION_TABLE`], by dotted name (`ext.<project>.<key>`):
+    /// declared to no program of bx's.
+    pub extension: Vec<String>,
+}
+
+/// Split a declaration into the keys the program could read, the keys inside
+/// tables, which it cannot, and the keys under `[ext.<project>]`, which no
+/// program of bx's is meant to.
 ///
 /// # Errors
 ///
 /// When the file is not valid TOML, or a TOP-LEVEL key holds a value with no
 /// single rendering. A value inside a table is never rendered, so it can never
 /// raise this.
-pub fn read_declaration(text: &str) -> Result<(Vec<Declared>, Vec<String>), String> {
+pub fn read_declaration(text: &str) -> Result<Split, String> {
     let parsed: toml::Table = text.parse().map_err(|error| format!("{error}"))?;
-    let mut top_level = Vec::new();
-    let mut tabled = Vec::new();
+    let mut split = Split::default();
     for (key, value) in &parsed {
         match value {
-            toml::Value::Table(inner) => {
-                for inner_key in inner.keys() {
-                    tabled.push(format!("{key}.{inner_key}"));
+            // ONE LEVEL DEEPER THAN THE OTHER TABLES, because the format's shape
+            // is `[ext.<project>]`: naming `ext.mnemosyne` alone would name a
+            // table and hide every key in it.
+            toml::Value::Table(projects) if key == EXTENSION_TABLE => {
+                for (project, held) in projects {
+                    match held {
+                        toml::Value::Table(inner) => {
+                            for inner_key in inner.keys() {
+                                split.extension.push(format!("{key}.{project}.{inner_key}"));
+                            }
+                        }
+                        _ => split.extension.push(format!("{key}.{project}")),
+                    }
                 }
             }
-            other => top_level.push(Declared {
+            toml::Value::Table(inner) => {
+                for inner_key in inner.keys() {
+                    split.tabled.push(format!("{key}.{inner_key}"));
+                }
+            }
+            other => split.top_level.push(Declared {
                 key: key.clone(),
                 rendering: render(other)
                     .map_err(|why| format!("`{key}` cannot be compared — {why}"))?,
@@ -374,7 +417,7 @@ pub fn read_declaration(text: &str) -> Result<(Vec<Declared>, Vec<String>), Stri
             }),
         }
     }
-    Ok((top_level, tabled))
+    Ok(split)
 }
 
 /// Parse what the program printed.
@@ -457,6 +500,7 @@ pub fn run(repository: &Path, program: &Path) -> Result<Report, String> {
             has_declaration: false,
             top_level: Vec::new(),
             tabled: Vec::new(),
+            extension: Vec::new(),
             program_keys: Vec::new(),
             writes_reach: Vec::new(),
             sweeps_tracked: 0,
@@ -493,7 +537,11 @@ pub fn run(repository: &Path, program: &Path) -> Result<Report, String> {
     }
 
     let program_keys: Vec<String> = answer.extracts.keys().cloned().collect();
-    let (top_level, tabled) = match read_declaration(&text) {
+    let Split {
+        top_level,
+        tabled,
+        extension,
+    } = match read_declaration(&text) {
         Ok(split) => split,
         Err(message) => {
             return Ok(Report {
@@ -501,6 +549,7 @@ pub fn run(repository: &Path, program: &Path) -> Result<Report, String> {
                 has_declaration: true,
                 top_level: Vec::new(),
                 tabled: Vec::new(),
+                extension: Vec::new(),
                 program_keys,
                 writes_reach: Vec::new(),
                 sweeps_tracked: 0,
@@ -538,6 +587,7 @@ pub fn run(repository: &Path, program: &Path) -> Result<Report, String> {
         has_declaration: true,
         top_level,
         tabled,
+        extension,
         program_keys,
         writes_reach,
         sweeps_tracked,

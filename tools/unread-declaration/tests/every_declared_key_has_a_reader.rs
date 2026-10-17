@@ -40,7 +40,7 @@ fn tracked_repository_declaring(
     files: &[(&str, &str)],
 ) -> PathBuf {
     let repository = root.join("repository");
-    std::fs::create_dir_all(repository.join(".claude")).expect("make the throwaway root");
+    std::fs::create_dir_all(&repository).expect("make the throwaway root");
     if let Some(text) = text {
         std::fs::write(repository.join(unread_declaration::DECLARATION), text)
             .expect("write the declaration");
@@ -63,7 +63,7 @@ fn tracked_repository_declaring(
 /// and cannot be asked.
 fn unversioned_declaring(root: &Path, text: &str) -> PathBuf {
     let repository = root.join("unversioned");
-    std::fs::create_dir_all(repository.join(".claude")).expect("make the throwaway root");
+    std::fs::create_dir_all(&repository).expect("make the throwaway root");
     std::fs::write(repository.join(unread_declaration::DECLARATION), text)
         .expect("write the declaration");
     repository
@@ -185,7 +185,9 @@ fn a_declaration_every_key_of_which_is_read_is_clean() {
     let root = tempfile::tempdir().expect("a temporary directory");
     let repository = repository_declaring(
         root.path(),
-        Some("send = \"tracked\"\nneeds = [\"cargo\", \"git\"]\npeak_gb_per_task = 2\n"),
+        Some(
+            "schema = 1\nsend = \"tracked\"\nneeds = [\"cargo\", \"git\"]\npeak_gb_per_task = 2\n",
+        ),
     );
     let says = answer_file(
         root.path(),
@@ -194,6 +196,7 @@ fn a_declaration_every_key_of_which_is_read_is_clean() {
             &repository.join(unread_declaration::DECLARATION),
             true,
             &[
+                ("schema", "1"),
                 ("send", "tracked"),
                 ("needs", "cargo git"),
                 ("peak_gb_per_task", "2"),
@@ -298,6 +301,48 @@ fn a_key_inside_a_table_is_named_and_not_judged() {
 }
 
 #[test]
+fn a_key_under_ext_is_named_apart_and_outside_the_law() {
+    // `[ext.<project>]` is the format's room for a project's own tools, and bx
+    // neither reads nor checks it: the program saying nothing about those keys
+    // is the expected answer, not a finding. They are named, and named APART
+    // from `[commands]`, because the reason they are not judged is a different
+    // one — `[commands]` is a limit of this reader, `[ext]` is outside the law.
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let repository = repository_declaring(
+        root.path(),
+        Some(
+            "schema = 1\n\n[commands]\nverify = \"cargo test\"\n\n\
+             [ext.mnemosyne]\nbudget = 3\nlabel = \"x\"\n",
+        ),
+    );
+    let says = answer_file(
+        root.path(),
+        "never-reads-ext",
+        &answer(
+            &repository.join(unread_declaration::DECLARATION),
+            true,
+            &[("schema", "1")],
+        ),
+    );
+    let output = gate(&repository, Some(&answering_program()), None, Some(&says));
+    assert_eq!(code(&output), 0, "{}", said(&output));
+    let words = said(&output);
+    assert!(
+        words.contains(
+            "2 key(s) under `[ext.<project>]` are this repository's own and bx neither reads \
+             nor checks them, so the law does not apply: ext.mnemosyne.budget, \
+             ext.mnemosyne.label"
+        ),
+        "each key is named by its full dotted name, not by the table that holds it:\n{words}"
+    );
+    assert!(
+        words.contains("1 key(s) inside a table are outside the program's namespace")
+            && words.contains("are NOT judged here: commands.verify\n"),
+        "and `[commands]` is still counted on its own, without the `[ext]` keys:\n{words}"
+    );
+}
+
+#[test]
 fn a_declaration_that_is_not_the_language_it_claims_is_a_finding() {
     let root = tempfile::tempdir().expect("a temporary directory");
     let repository = repository_declaring(root.path(), Some("send =\nneeds = [\"cargo\"]\n"));
@@ -361,7 +406,10 @@ fn a_program_answering_about_another_file_is_a_refusal() {
         root.path(),
         "stood-somewhere-else",
         &answer(
-            &root.path().join("elsewhere/.claude/remote-build.toml"),
+            &root
+                .path()
+                .join("elsewhere")
+                .join(unread_declaration::DECLARATION),
             true,
             &[("send", "tracked")],
         ),

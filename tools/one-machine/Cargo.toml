@@ -48,7 +48,7 @@ categories = ["development-tools"]
 
 [dependencies]
 # THE COMMAND THE CENSUS RUNS COMES FROM THE DECLARATION, not from this crate.
-# `.claude/remote-build.toml` already states how this repository is verified on a
+# `bx.toml` already states how this repository is verified on a
 # build machine (`[commands] verify`), and R1197 put those values into the
 # population of the laws that read every cargo command this repository issues. A
 # copy spelled here would be a second command outside every one of them.

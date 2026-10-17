@@ -78,7 +78,7 @@
 #
 #   5e. Declaration gate (R1189) — `tools/unread-declaration`, on EVERY
 #      commit rather than on a staged path: every top-level key in
-#      `.claude/remote-build.toml` is one `bx` reports reading, asked of the
+#      `bx.toml` is one `bx` reports reading, asked of the
 #      program (`--explain-declaration`) rather than of a copy of its schema.
 #      The reader is machine-wide and outside this checkout, so the half that
 #      rots moves no byte here — which is why there is no staged-file guard.
@@ -86,7 +86,7 @@
 #
 #   5h. Requirement gate (R1210) — `tools/undeclared-requirement`, on EVERY
 #      commit: every package this repository's CI installs is one
-#      `.claude/remote-build.toml` names. CI is the one far side this
+#      `bx.toml` names. CI is the one far side this
 #      repository specifies completely, so what it installs is the set a
 #      bare machine is already known to lack; the build machine's copy of
 #      that set had no witness, and `protobuf-compiler` was missing from it
@@ -534,7 +534,7 @@ fi
 # subject is HALF outside it: the declaration is here and its only reader is
 # `~/.claude/remote-build/bin/bx`, a machine-wide program that can rename a key
 # or change a pattern without a single byte moving in this checkout. A trigger
-# that waited for `.claude/remote-build.toml` to be staged would never fire for
+# that waited for `bx.toml` to be staged would never fire for
 # the half that actually rots.
 #
 # It has rotted twice on this one file. `packages` was documented for as long as
@@ -587,7 +587,7 @@ fi
 # needs a shell and a linker — and CI is the only far side this repository
 # specifies completely: a stock runner image, plus every departure written out as
 # a step. So what CI installs is exactly the set already discovered to be missing
-# from a bare machine, and `.claude/remote-build.toml` is where that set belongs.
+# from a bare machine, and `bx.toml` is where that set belongs.
 #
 # It was not there. `protobuf-compiler` has been installed by these workflows
 # since 2026-07-31 (R888, which noted that the local hooks could not see the

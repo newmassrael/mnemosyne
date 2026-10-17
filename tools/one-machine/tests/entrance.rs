@@ -39,9 +39,8 @@ fn a_repository() -> tempfile::TempDir {
     git(at, &["init", "--quiet"]);
     git(at, &["config", "user.email", "case@example.invalid"]);
     git(at, &["config", "user.name", "a case"]);
-    std::fs::create_dir_all(at.join(".claude")).expect("a declaration directory");
     std::fs::write(
-        at.join(".claude/remote-build.toml"),
+        at.join(one_machine::DECLARATION),
         "[commands]\nverify = \"scripts/verify.sh -- cargo test --workspace --locked\"\n",
     )
     .expect("a declaration");
@@ -141,7 +140,7 @@ fn write_claim(at: &Path, fingerprint: &str) {
 // ── what this repository itself declares ───────────────────────────────────
 
 /// The census has to be a census OF something, and that something is the
-/// declaration's. If this row ever leaves `.claude/remote-build.toml`, the lane
+/// declaration's. If this row ever leaves `bx.toml`, the lane
 /// loses its command — and it would lose it silently, because a gate with no
 /// command to run finds nothing.
 #[test]
@@ -232,7 +231,7 @@ fn send_refuses_a_placement_program_without_the_seam() {
 fn send_refuses_a_repository_that_declares_no_command() {
     let tree = a_repository();
     let at = tree.path();
-    std::fs::write(at.join(".claude/remote-build.toml"), "send = \"tracked\"\n")
+    std::fs::write(at.join(one_machine::DECLARATION), "send = \"tracked\"\n")
         .expect("a declaration with no commands");
     answers(
         at,

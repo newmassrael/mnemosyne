@@ -1195,6 +1195,9 @@ fn pre_commit_accepts_a_scratch_path_that_names_the_process() {
 /// the program and repaired by making the budget an argument.
 const READ_DECLARATION: &str = "send = \"tracked\"\nneeds = [\"cargo\"]\npeak_gb_per_task = 2\n";
 
+/// Where a fixture's build-machine declaration goes: bx's, at the root.
+const DECLARATION_FILE: &str = "bx.toml";
+
 /// A `HOME` whose machine-wide program answers `--explain-declaration` with
 /// fixed text, or — with `None` — one where no such program is installed.
 ///
@@ -1221,7 +1224,7 @@ fn home_whose_program_answers(answer: Option<&str>) -> TempDir {
 fn declaration_answer(f: &Fixture, extracts: &[(&str, &str)]) -> String {
     let mut lines = vec![format!(
         "decl-file\t{}\tpresent",
-        f.path().join(".claude/remote-build.toml").display()
+        f.path().join(DECLARATION_FILE).display()
     )];
     for (key, value) in extracts {
         lines.push(format!("decl\t{key}\t{value}"));
@@ -1260,7 +1263,7 @@ fn run_pre_commit_with(f: &Fixture, home: &Path) -> Output {
 #[test]
 fn pre_commit_accepts_a_declaration_every_key_of_which_the_program_reads() {
     let f = Fixture::new();
-    f.write(".claude/remote-build.toml", READ_DECLARATION);
+    f.write(DECLARATION_FILE, READ_DECLARATION);
     f.stage_all();
     let home = home_whose_program_answers(Some(&declaration_answer(
         &f,
@@ -1294,7 +1297,7 @@ fn pre_commit_rejects_a_declared_key_the_program_never_reads() {
     // answers without the key, which is exactly what those programs did.
     let f = Fixture::new();
     f.write(
-        ".claude/remote-build.toml",
+        DECLARATION_FILE,
         "send = \"tracked\"\nan_option_this_case_invented = 1\n",
     );
     f.stage_all();
@@ -1327,7 +1330,7 @@ fn pre_commit_tells_a_declaration_gate_that_could_not_ask_from_one_that_found_a_
     // collapsed it into the finding would send somebody hunting for a bad key in
     // a declaration whose keys are all fine.
     let f = Fixture::new();
-    f.write(".claude/remote-build.toml", READ_DECLARATION);
+    f.write(DECLARATION_FILE, READ_DECLARATION);
     f.stage_all();
     let home = home_whose_program_answers(None);
 
@@ -1370,7 +1373,7 @@ fn pre_commit_accepts_a_workflow_whose_installs_the_declaration_names() {
     let f = Fixture::new();
     f.write(".github/workflows/ci.yml", WORKFLOW_INSTALLING);
     f.write(
-        ".claude/remote-build.toml",
+        DECLARATION_FILE,
         "send = \"tracked\"\npackages = [\"jq\"]\n",
     );
     f.stage_all();
@@ -1399,7 +1402,7 @@ fn pre_commit_rejects_a_package_ci_installs_that_the_declaration_never_names() {
     let f = Fixture::new();
     f.write(".github/workflows/ci.yml", WORKFLOW_INSTALLING);
     f.write(
-        ".claude/remote-build.toml",
+        DECLARATION_FILE,
         "send = \"tracked\"\npackages = [\"libclang-common-18-dev\"]\n",
     );
     f.stage_all();
@@ -1435,7 +1438,7 @@ fn pre_commit_tells_a_requirement_gate_that_could_not_judge_from_one_that_found_
          - run: sudo apt-get install -y jq\n",
     );
     f.write(
-        ".claude/remote-build.toml",
+        DECLARATION_FILE,
         "send = \"tracked\"\npackages = [\"jq\"]\n",
     );
     f.stage_all();
@@ -3086,7 +3089,7 @@ const REACHES_A_MACHINE_AND_STILL_ASKS_ABOUT_THE_TREE: [(&str, &str); 6] = [
 /// could render a verdict where it was put. So "give it a job" and "give it a
 /// job that can only ever answer NO VERDICT" were the same answer, and
 /// `unread-declaration` was given the second one: it holds
-/// `.claude/remote-build.toml` against `$HOME/.claude/remote-build/bin/bx`, a
+/// `bx.toml` against `$HOME/.claude/remote-build/bin/bx`, a
 /// machine-wide binary this repository does not track and no job installs, so
 /// on a runner it exits 2 and said so on every push from that day.
 ///

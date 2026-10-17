@@ -1,7 +1,7 @@
 # undeclared-requirement — the gate for what a far side has to be GIVEN before
 # it can build this repository.
 #
-# `.claude/remote-build.toml` names what a build machine must have (`needs`) and
+# `bx.toml` names what a build machine must have (`needs`) and
 # what to install to get it (`packages`). Nothing asked whether that list is
 # COMPLETE. The only oracle was to build on a host that lacked something and read
 # the failure, which is why `protoc` stayed unnamed there for as long as the

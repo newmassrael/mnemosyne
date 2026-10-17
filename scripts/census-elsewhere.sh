@@ -22,7 +22,7 @@
 #     syscalls the stream must carry is a fact about that reader's model — R1233
 #     is what a second copy of it costs;
 #   * the command under the census is `[commands] verify` in
-#     `.claude/remote-build.toml`, which is where this repository already says
+#     `bx.toml`, which is where this repository already says
 #     how it is verified on a build machine, and is in the population of the laws
 #     that read every cargo command this repository issues.
 #

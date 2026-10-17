@@ -3,7 +3,7 @@
 //! # Why the cases stand outside this checkout
 //!
 //! Both sides of this law are files at fixed paths inside a repository root —
-//! `.github/workflows/` and `.claude/remote-build.toml` — and the population is
+//! `.github/workflows/` and `bx.toml` — and the population is
 //! read from `git ls-files`, so the only way to vary either is to build a
 //! throwaway repository and stand in it.
 //!
@@ -280,7 +280,6 @@ fn a_requirement_key_that_is_not_a_list_of_names_refuses() {
 fn repository(root: &Path, workflow: &str, declaration: Option<&str>) -> PathBuf {
     let repository = root.join("repository");
     std::fs::create_dir_all(repository.join(".github/workflows")).expect("make the workflows");
-    std::fs::create_dir_all(repository.join(".claude")).expect("make the declaration directory");
     std::fs::write(repository.join(".github/workflows/ci.yml"), workflow).expect("write it");
     if let Some(text) = declaration {
         std::fs::write(repository.join(undeclared_requirement::DECLARATION), text)
