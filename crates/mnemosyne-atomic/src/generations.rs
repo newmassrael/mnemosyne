@@ -1010,6 +1010,23 @@ pub const GENERATIONS: &[Generation] = &[
         migrate: None,
         probe: Probe::NotBreaking,
     },
+    // v48→v49 changes what an ABSENT publishable field means, and lets a ledger be
+    // sealed into segment files (Round 1344, `ledger_layout`). Before v49 a
+    // publishable field was skipped when EMPTY, so absent meant empty; from v49 it
+    // is written only where it differs from its audit twin, so absent means the
+    // twin. The rewrite writes every absent one out as the empty it meant, so a
+    // publishable half redacted to nothing is not read back as its audit text. A
+    // v49 main file of a sealed store lacks the sealed entries, so a pre-R1344
+    // binary must not read it as a shorter ledger: it hits the monotone
+    // `> CURRENT` guard instead.
+    Generation {
+        to: 49,
+        cost: Cost::Migrated,
+        round: 1344,
+        what: "publishable fields are written only where they differ; the ledger may be sealed into segments",
+        migrate: Some(crate::ledger_layout::migrate_publishable_absent_is_empty),
+        probe: Probe::NotBreaking,
+    },
 ];
 
 /// The store schema generation the current binary writes and validates against
@@ -1143,7 +1160,7 @@ mod tests {
         // and this says which number the ladder currently reaches, so a reader
         // comparing it with a store's `schema_version` is comparing two things
         // that were derived the same way.
-        assert_eq!(CURRENT_SCHEMA_VERSION, 48);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 49);
     }
 
     #[test]
@@ -1158,14 +1175,14 @@ mod tests {
         let crossing = crossed_by(44);
         assert_eq!(
             crossing.iter().map(|g| g.to).collect::<Vec<_>>(),
-            vec![45, 46, 47, 48]
+            vec![45, 46, 47, 48, 49]
         );
         assert!(crossed_by(1).len() == GENERATIONS.len());
     }
 
-    /// THE ANSWER R1247 COULD NOT GIVE. A store at generation 23 is 25
+    /// THE ANSWER R1247 COULD NOT GIVE. A store at generation 23 is 26
     /// generations behind, and that number is an upper bound: what it actually
-    /// costs is four rungs out of twenty-five, and this is where a reader
+    /// costs is four rungs out of twenty-six, and this is where a reader
     /// learns which — and, since R1255, which of the two ways each one bites.
     ///
     /// BOTH NUMBERS MOVE WITH THE LADDER, and this sentence is a count stated
@@ -1175,7 +1192,7 @@ mod tests {
     #[test]
     fn the_note_names_what_costs_something_and_counts_the_rest() {
         let note = crossing_note(23);
-        assert!(note.contains("crossing 25 generation(s)"), "{note}");
+        assert!(note.contains("crossing 26 generation(s)"), "{note}");
         // v29, v32 and v33 refuse to open; v24 OPENS and refuses the write,
         // which is the distinction a probe found rather than a paragraph.
         assert!(note.contains("3 that may refuse to open"), "{note}");
@@ -1195,7 +1212,7 @@ mod tests {
         );
         // And the migrated ones are counted rather than named: they cost a
         // person nothing, which is the whole distinction.
-        assert!(note.contains("4 migrated on load"), "{note}");
+        assert!(note.contains("5 migrated on load"), "{note}");
     }
 
     /// A store body at `version`, written where `load` will find it.

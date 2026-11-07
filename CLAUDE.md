@@ -52,6 +52,17 @@ recommendation.
 ### ❌ "split atomic store across multiple files"
 - Cross-ref graph fans out drastically.
 - Single source-of-truth contract carries.
+- **One exception, decided by the owner (2026-11-08, Round 1344): a FROZEN LEDGER
+ may be sealed into segment files** (`set-ledger-segmentation`, `ledger_layout`).
+ Measured cause: watching-zenoh's store reached 56 MB (past GitHub's 50 MB
+ advisory) and every round rewrote all of it. What makes it not the split this
+ rule forbids: only changelog entries move, sealed in round order and never
+ re-cut; sections, inventory and every cross-ref stay in the main file; `load`
+ splices the segments back BEFORE the ladder and the typed parse, so every reader
+ sees one store; the main file pins each segment by sha256, so a missing or edited
+ segment is refused, never read as a shorter ledger. Splitting anything else —
+ sections by doc, inventory by kind, a ledger by topic — is still this
+ anti-pattern.
 
 ### ❌ "unify all Round entries to a standard template" (frozen zone)
 - Retroactive change to existing entries = frozen ledger violation.

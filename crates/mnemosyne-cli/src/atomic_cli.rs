@@ -38,13 +38,13 @@ use mnemosyne_atomic::{
     add_inventory_entry, add_section_binding, add_section_caveat, add_section_example,
     append_changelog_entry, append_confirmation_event, remove_inventory_entry, remove_section,
     remove_section_binding, set_inventory_section_ref, set_inventory_status,
-    set_section_alternatives, set_section_binding_kind, set_section_coverage_expectation,
-    set_section_decision_status, set_section_impact_scope, set_section_inputs, set_section_intent,
-    set_section_outputs, set_section_parent_doc, set_section_parent_section, set_section_rationale,
-    set_section_title, set_section_verification_expectation, ArtifactHashes, AtomicMutateError,
-    AtomicMutateReceipt, AtomicStore, BindingKind, ChangelogEntryDraft, ConfirmMethod,
-    ConfirmationClaim, ConfirmationEvent, Confirmer, ConfirmerKind, ExampleBlock,
-    RejectedAlternative, Verdict,
+    set_ledger_segmentation, set_section_alternatives, set_section_binding_kind,
+    set_section_coverage_expectation, set_section_decision_status, set_section_impact_scope,
+    set_section_inputs, set_section_intent, set_section_outputs, set_section_parent_doc,
+    set_section_parent_section, set_section_rationale, set_section_title,
+    set_section_verification_expectation, ArtifactHashes, AtomicMutateError, AtomicMutateReceipt,
+    AtomicStore, BindingKind, ChangelogEntryDraft, ConfirmMethod, ConfirmationClaim,
+    ConfirmationEvent, Confirmer, ConfirmerKind, ExampleBlock, RejectedAlternative, Verdict,
 };
 use mnemosyne_config::discover_config;
 // Round 730 (DEBT-K) — the parameter-gate op; parsed from the CLI via serde (the
@@ -2849,6 +2849,50 @@ pub fn cmd_set_section_title(workspace_root: &Path, args: &[String]) -> Result<(
     let mut store = AtomicStore::load(&sidecar_path).map_err(|e| anyhow!("{}", e))?;
     finalize_mutate(
         set_section_title(&mut store, &sidecar_path, &section, &title),
+        json,
+    )
+}
+
+/// Round 1344 — seal the ledger into segment files of `--entries` entries each.
+pub fn cmd_set_ledger_segmentation(workspace_root: &Path, args: &[String]) -> Result<(), CliError> {
+    let mut entries: Option<u32> = None;
+    let mut reason: Option<String> = None;
+    let mut sidecar: Option<String> = None;
+    let mut json = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--entries" => {
+                let text = iter.next().ok_or_else(|| anyhow!("--entries missing"))?;
+                entries = Some(
+                    text.parse()
+                        .map_err(|_| anyhow!("--entries `{}` is not a count", text))?,
+                )
+            }
+            "--reason" => {
+                reason = Some(
+                    iter.next()
+                        .ok_or_else(|| anyhow!("--reason missing"))?
+                        .clone(),
+                )
+            }
+            "--sidecar" => {
+                sidecar = Some(
+                    iter.next()
+                        .ok_or_else(|| anyhow!("--sidecar missing"))?
+                        .clone(),
+                )
+            }
+            "--json" => json = true,
+            other => return Err(anyhow!("unknown flag `{}`", other).into()),
+        }
+    }
+    let entries = entries.ok_or_else(|| anyhow!("--entries arg required"))?;
+    let reason = reason.ok_or_else(|| anyhow!("--reason arg required"))?;
+    let sidecar_path = resolve_sidecar(workspace_root, cli_path(sidecar.as_deref())?.as_ref())?;
+    let mut store = AtomicStore::load(&sidecar_path).map_err(|e| anyhow!("{}", e))?;
+    finalize_mutate(
+        set_ledger_segmentation(&mut store, &sidecar_path, entries, &reason),
         json,
     )
 }

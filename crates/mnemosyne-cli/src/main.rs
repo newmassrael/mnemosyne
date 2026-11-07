@@ -1115,6 +1115,18 @@ static COMMANDS: &[Command] = &[
         run: |c| atomic_cli::cmd_set_section_title(&c.anchor()?, c.rest()),
     },
     Command {
+        name: "set-ledger-segmentation",
+        aliases: &[],
+        group: Some(&GROUP_ATOMIC_MUTATE),
+        blank_before: false,
+        usage: &["set-ledger-segmentation --entries <N> --reason <why> [--sidecar <path>] [--json]"],
+        notes: &[
+            "Seals the ledger into ledger/segment-NNNN.json files beside the main file, N entries each; \
+             the main file keeps at most N unsealed entries and lists each segment's sha256.",
+        ],
+        run: |c| atomic_cli::cmd_set_ledger_segmentation(&c.anchor()?, c.rest()),
+    },
+    Command {
         name: "set-section-parent-doc",
         aliases: &[],
         group: Some(&GROUP_ATOMIC_MUTATE),

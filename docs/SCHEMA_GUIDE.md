@@ -371,7 +371,18 @@ you `informative`, it is older than R422 — the store will refuse it.
  `content_hash_after` (required SHA256) and optional
  `content_hash_before`. `emit-publishable-override-ledger-draft` prints
  a ready-to-paste block for a diverged entry. Unledgered divergence is a
- validate-workspace failure (R296 gate).
+ validate-workspace failure (R296 gate). On disk (schema v49, Round 1344)
+ a `publishable_*` field is written only where it diverges, and an absent
+ one reads back as its audit twin; a diverged field is written even when
+ empty, so a redaction to nothing stays one.
+- **Ledger segments** (`set-ledger-segmentation --entries N --reason …`,
+ Round 1344) — seal the frozen ledger into `ledger/segment-NNNN.json`
+ files beside the main file, N entries each, in round order and never
+ re-cut. The main file keeps at most N unsealed entries and pins each
+ segment by sha256 under `ledger_layout`; `load` splices the segments back
+ before anything reads the store, and refuses one that is missing or
+ changed. Sections, inventory and cross-refs never leave the main file.
+ Opt-in: a store that stays small has no reason to be more than one file.
 - **`[[orphan_ledger]]`** — register legitimate cross-ref carries
  (e.g. references to legacy docs you preserved by design). Each entry
  names `doc` / `from` / `to` / `kind` / `reason`. The validator's

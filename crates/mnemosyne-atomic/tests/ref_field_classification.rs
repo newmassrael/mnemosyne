@@ -111,6 +111,11 @@ const SOURCES: &[(&str, &str)] = &[
         "core/section_ref.rs",
         include_str!("../../mnemosyne-core/src/section_ref.rs"),
     ),
+    // Round 1344 — `AtomicStore.ledger_layout`'s types.
+    (
+        "atomic/ledger_layout.rs",
+        include_str!("../src/ledger_layout.rs"),
+    ),
 ];
 
 /// The registry id types (Round 838/839). A field of one of these is a ref whose
@@ -405,6 +410,27 @@ fn is_map_shaped(decl: &TypeDecl) -> bool {
     })
 }
 
+/// Whether `decl` refuses a key it does not model. Round 1344: a type whose serde
+/// reading is DELEGATED (`#[serde(from = "path::X")]`, serde reads X and converts)
+/// refuses exactly what X refuses, so the attribute is looked for on X — declared
+/// anywhere in the crates' sources — and writing it on the delegating type, where
+/// serde does nothing with it, would be a claim instead of a fact.
+fn refuses_unknown_keys(decl: &TypeDecl) -> bool {
+    if decl.attributes.contains("deny_unknown_fields") {
+        return true;
+    }
+    let Some(rest) = decl.attributes.split("from = \"").nth(1) else {
+        return false;
+    };
+    let path = rest.split('"').next().unwrap_or("");
+    let delegate = path.rsplit("::").next().unwrap_or(path);
+    crate_sources().iter().any(|(_, src)| {
+        decls_in(src, Headers::Anywhere)
+            .into_iter()
+            .any(|(name, d)| name == delegate && d.attributes.contains("deny_unknown_fields"))
+    })
+}
+
 /// A `Deserialize` type that reads past an unknown key ON PURPOSE, and why.
 ///
 /// Every row is a decision somebody can defend in review. A row that stops
@@ -486,7 +512,7 @@ fn every_type_read_from_json_refuses_a_key_it_does_not_model() {
                 continue;
             }
             map_shaped += 1;
-            if decl.attributes.contains("deny_unknown_fields") {
+            if refuses_unknown_keys(&decl) {
                 continue;
             }
             if LENIENT_BY_DESIGN
@@ -610,7 +636,7 @@ fn every_map_shaped_type_under_the_store_denies_unknown_fields() {
     let lenient: Vec<&String> = map_shaped
         .iter()
         .copied()
-        .filter(|t| !decls[*t].attributes.contains("deny_unknown_fields"))
+        .filter(|t| !refuses_unknown_keys(&decls[*t]))
         .collect();
     assert!(
         lenient.is_empty(),
@@ -672,6 +698,9 @@ const CLASSIFIED: &[(&str, &str, Coverage, &str)] = &[
     // normal case — the ledger outlives what it describes, which is what an
     // audit trail is for. A dangling-ref scan over `target_id` would report the
     // ledger working as a violation.
+    ("LedgerSegment", "file", Coverage::NotARef, "a segment file beside the main file; `load` refuses the store when it is missing or its bytes are not the pinned sha256"),
+    ("LedgerSegment", "ids", Coverage::NotARef, "never written: read at load from the segment's own entry keys"),
+    ("LedgerSegment", "sha256", Coverage::NotARef, "the digest `load` holds the segment's bytes to — not a store key"),
     ("MutationReason", "primitive", Coverage::NotARef, "the primitive's own name, as the receipt spells it"),
     ("MutationReason", "target_kind", Coverage::NotARef, "the receipt's kind word, not a registry key"),
     ("MutationReason", "target_id", Coverage::NotARef, "what changed, recorded even when the change was its removal"),

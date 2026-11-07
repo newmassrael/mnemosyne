@@ -3716,17 +3716,27 @@ fn pre_push_rejects_a_range_carrying_an_identity_the_allow_list_does_not_name() 
     f.git(&["commit", "--no-verify", "-q", "-m", "test(fixture): seed"]);
     f.write("late.txt", "late\n");
     f.stage_all();
-    let made = f.git_allow_failure(&[
-        "-c",
-        &format!("user.email={FOREIGN_IDENT}"),
-        "-c",
-        "user.name=probe",
-        "commit",
-        "--no-verify",
-        "-q",
-        "-m",
-        "test(fixture): a commit the hooks never saw",
-    ]);
+    // The foreign identity goes in through the ENVIRONMENT, which outranks every
+    // config: a `-c user.email=` here was overridden by a `GIT_AUTHOR_EMAIL` the
+    // build machine's runner exports, the commit carried an allowed address, and
+    // this test failed there while passing everywhere else (measured on the
+    // fleet host, Round 1344).
+    let made = Command::new("git")
+        .args([
+            "commit",
+            "--no-verify",
+            "-q",
+            "-m",
+            "test(fixture): a commit the hooks never saw",
+        ])
+        .current_dir(f.path())
+        .env("CARGO_TARGET_DIR", f.path().join("target"))
+        .env("GIT_AUTHOR_EMAIL", FOREIGN_IDENT)
+        .env("GIT_AUTHOR_NAME", "probe")
+        .env("GIT_COMMITTER_EMAIL", FOREIGN_IDENT)
+        .env("GIT_COMMITTER_NAME", "probe")
+        .output()
+        .expect("git exec");
     assert!(
         made.status.success(),
         "the fixture's second commit must land: {}",

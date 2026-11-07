@@ -31,6 +31,8 @@
 //! extension and section seeding are deferred to later rounds.
 
 pub mod generations;
+mod ledger_layout;
+pub use ledger_layout::{LedgerLayout, LedgerSegment};
 pub mod project;
 pub mod redact;
 pub use generations::{crossed_by, crossing_note, Cost, Generation, CURRENT_SCHEMA_VERSION};
@@ -703,20 +705,24 @@ pub struct VerificationRun {
 /// `verification_bullets` / `impact_refs` / `carry_forward_bullets` are kept
 /// as the **audit** half (no rename → existing JSON loads unchanged); the
 /// publishable half is opt-in via the new `publishable_*` keys.
+///
+/// On disk (Round 1344, schema v49) the entry is written through
+/// `ledger_layout::ChangelogEntryOnDisk`, which holds the field attributes: a
+/// publishable field is written only where it differs from its audit twin, and an
+/// absent one reads back as that twin. The fields below are the in-memory model,
+/// unchanged by the encoding.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(
+    from = "ledger_layout::ChangelogEntryOnDisk",
+    into = "ledger_layout::ChangelogEntryOnDisk"
+)]
 pub struct AtomicChangelogEntry {
     /// Audit half — 1 sentence headline. Frozen after first commit (T2 scope).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_summary: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes_bullets: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verification_bullets: Vec<String>,
     /// cross-ref list (target section_id without `§` prefix). Audit half.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub impact_refs: Vec<mnemosyne_core::SectionId>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub carry_forward_bullets: Vec<String>,
 
     /// Round 979 — what the recorded population looked like when this entry
@@ -725,7 +731,6 @@ pub struct AtomicChangelogEntry {
     /// (R294/R295), and there is no prose here to redact — a mutable copy of
     /// these counts would be a number an author could set by hand, which is the
     /// one thing [`PopulationCensus`] exists to make impossible.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub population_census: Vec<PopulationCensus>,
 
     /// Round 1316 — the verification runs this entry files as data rather than
@@ -734,7 +739,6 @@ pub struct AtomicChangelogEntry {
     /// layer exists so prose can be redacted, there is no prose here, and a
     /// mutable copy of a verdict would be a verdict an author could set — which
     /// is the defect this field exists to remove.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verification_runs: Vec<VerificationRun>,
 
     /// Round 294 — publishable half. Mutable view layer; default = audit
@@ -742,15 +746,10 @@ pub struct AtomicChangelogEntry {
     /// introduces publishable setters; R296 wires
     /// `[[publishable_override_ledger]]` so divergence from the audit half
     /// requires an explicit reason and content_hash anchor.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publishable_decision_summary: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub publishable_changes_bullets: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub publishable_verification_bullets: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub publishable_impact_refs: Vec<mnemosyne_core::SectionId>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub publishable_carry_forward_bullets: Vec<String>,
 }
 
@@ -1142,6 +1141,12 @@ pub struct AtomicStore {
     /// pre-v36 stores.
     #[serde(default)]
     pub fact_counts: BTreeMap<mnemosyne_core::FactId, i64>,
+    /// Round 1344 — where the sealed part of the ledger lives
+    /// ([`ledger_layout`](crate::LedgerLayout)): `None` keeps the whole ledger in this
+    /// file, as every store did before. Set by `set_ledger_segmentation`; `save`
+    /// seals and `load` splices, so nothing else reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_layout: Option<LedgerLayout>,
     /// Schema version — bump on breaking shape change.
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
@@ -1500,6 +1505,11 @@ pub enum AtomicStoreError {
     },
     #[error("schema version mismatch: store={store} expected ≤ {expected}")]
     SchemaVersionMismatch { store: u32, expected: u32 },
+    /// Round 1344 — a sealed ledger segment the main file lists cannot be read
+    /// as the segment it recorded: missing, changed, from another generation, or
+    /// holding an entry twice. Refused by name, never read as a shorter ledger.
+    #[error("ledger segment `{file}`: {detail}")]
+    LedgerSegment { file: String, detail: String },
     /// Round 708 — the free-text `value` object shape AND the `scalar` predicate
     /// `object_kind` were both removed. A store still carrying either cannot be
     /// loaded until it is migrated to a registered shape (token / quantity /
@@ -1966,6 +1976,11 @@ impl AtomicStore {
         // with nothing to run does not compile and one nobody dispatched
         // cannot exist. Order is the ladder's, which is the order they have to
         // run in: each rewrite assumes the shapes below it have already landed.
+        // Round 1344 — a sealed ledger is spliced back into the raw document FIRST,
+        // so the ladder, the typed parse and every reader after them see the whole
+        // ledger, as they did when it was one file.
+        let segment_ids = ledger_layout::splice_segments(path, &mut raw, on_disk_version)
+            .map_err(|cause| stale_generation(on_disk_version, cause))?;
         for generation in generations::crossed_by(on_disk_version) {
             if let Some(rewrite) = generation.migrate {
                 rewrite(&mut raw);
@@ -1996,6 +2011,7 @@ impl AtomicStore {
                 entry.clone_audit_into_publishable();
             }
         }
+        ledger_layout::attach_segment_ids(&mut store.ledger_layout, segment_ids);
         Ok(store)
     }
 
@@ -2079,6 +2095,18 @@ impl AtomicStore {
         }
         let mut store = self.clone();
         store.schema_version = CURRENT_SCHEMA_VERSION;
+        // Round 1344 — a sealed ledger's segments are written (and what is due is
+        // sealed) before the main file, which records each segment's sha256.
+        if let Some(layout) = &self.ledger_layout {
+            let (remaining, layout) = ledger_layout::write_segments(
+                path,
+                CURRENT_SCHEMA_VERSION,
+                layout,
+                &self.changelog_entries,
+            )?;
+            store.changelog_entries = remaining;
+            store.ledger_layout = Some(layout);
+        }
         let json = serde_json::to_vec_pretty(&store)?;
         let tmp_path = path.with_extension("json.tmp");
         {
@@ -3235,6 +3263,44 @@ pub fn set_section_title(
         "set_section_title",
         "section",
         section_id,
+    )
+}
+
+/// Round 1344 — seal the ledger into segments of `segment_entries` entries each
+/// ([`LedgerLayout`]). The policy is the store's own and lives in its main file;
+/// the save this call makes seals every full segment that is due, and every later
+/// save seals the next one when it fills. Changing the size applies to segments
+/// sealed from then on: a sealed segment is part of the record and is never
+/// re-cut, which is also why a ledger is not unsealed (a size of 0 is refused).
+pub fn set_ledger_segmentation(
+    store: &mut AtomicStore,
+    sidecar_path: &Path,
+    segment_entries: u32,
+    reason: &str,
+) -> Result<AtomicMutateReceipt, AtomicMutateError> {
+    if segment_entries == 0 {
+        return Err(AtomicMutateError::Validation(
+            "set_ledger_segmentation: segment_entries must be at least 1; a sealed ledger is \
+             not unsealed, its segments are part of the record"
+                .to_string(),
+        ));
+    }
+    match &mut store.ledger_layout {
+        Some(layout) => layout.segment_entries = segment_entries,
+        None => {
+            store.ledger_layout = Some(LedgerLayout {
+                segment_entries,
+                segments: Vec::new(),
+            })
+        }
+    }
+    save_reasoned(
+        store,
+        sidecar_path,
+        "set_ledger_segmentation",
+        "store",
+        "ledger_layout",
+        reason,
     )
 }
 
@@ -12759,6 +12825,9 @@ mod tests {
                 AtomicStoreError::RemovedValueShape { .. } => Class::Illegible,
                 // The same: a behind store's shape refusal arrives wrapped.
                 AtomicStoreError::Shape { .. } => Class::Illegible,
+                // The same again (Round 1344): a behind store's segment refusal
+                // arrives wrapped by `load`.
+                AtomicStoreError::LedgerSegment { .. } => Class::Illegible,
                 AtomicStoreError::StaleGeneration { .. } => Class::Behind,
             }
         }
@@ -15011,6 +15080,12 @@ mod tests {
             parameter_deltas: _, // -> parameter_delta_violations
             parameter_gates: _,  // -> parameter_gate_violations
             fact_counts: _,      // -> fact_count_violations
+            // LAYOUT, NOT CONTENT (Round 1344): where the sealed ledger lives. Its
+            // rows name segment files, and `load` refuses a store whose segment is
+            // missing, changed (sha256), from another generation or holding an entry
+            // twice, so no store with a broken row ever reaches a `*_violations`
+            // scan. It emits no ref into any registry.
+            ledger_layout: _,
         } = AtomicStore::new();
 
         // (2) FORCED DETECTOR WIRING — every `pub fn *_violations` in the source
