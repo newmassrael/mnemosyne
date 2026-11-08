@@ -12750,6 +12750,38 @@
         }
       ]
     },
+    "Round 1346 — git is asked about the directory a check names, not an inherited GIT_DIR": {
+      "decision_summary": "git is asked about the repository that holds the directory a check names, never about the one an inherited GIT_DIR names. The verification-record check printed \"no committed store at HEAD\" on every commit the pre-commit hook of a linked worktree judged, while the same command at a shell answered: such a hook runs with GIT_DIR exported (measured; a plain clone's does not), the check runs git from the store's own directory, and with GIT_DIR set and no work tree git takes the current directory as the top of the work tree, so ./workspace.atomic.json was looked up at the repository root and not found. Round 1345 named the symptom a sealed-ledger defect; that defect was real and is fixed, but this was the cause of what was seen. Every production git call now goes through mnemosyne_core::git_in, which runs git in the named directory without GIT_DIR or GIT_WORK_TREE. GIT_INDEX_FILE is left alone: git resolves a relative one against the top of the work tree it found (measured from a subdirectory), so the hook's index is still the one read. The build stamp keeps its own copy of the rule because it has no dependencies; a build run by such a hook had stamped a clean tree dirty for the same reason.",
+      "changes_bullets": [
+        "mnemosyne-core git_in: git in a directory, with GIT_DIR and GIT_WORK_TREE not inherited",
+        "mnemosyne-ops validate (committed store, census report), mnemosyne-validate code_refs (untracked files, numbering origin) and mnemosyne-cli (recent commit labels) ask git through it",
+        "mnemosyne-build-stamp asks git the same way, in its own copy",
+        "verification_record_smoke: the_check_reads_the_committed_store_under_a_hooks_git_dir runs validate-workspace with an absolute and a relative GIT_DIR against the shell run as its control"
+      ],
+      "verification_bullets": [
+        "measured in a scratch repository: a plain clone's pre-commit hook gets no GIT_DIR and GIT_INDEX_FILE=.git/index, commit -a and commit with paths an absolute temporary index, and git ls-files run from a subdirectory with GIT_INDEX_FILE=.git/index reads the same index as without it; validate-workspace with GIT_DIR set reproduced the UNDECIDABLE line on a watching-zenoh worktree",
+        "on the build host: named-environment over the workspace clean; the_check_reads_the_committed_store_under_a_hooks_git_dir and no_library_crate_resolves_a_path_from_the_working_directory passed",
+        "scripts/verify.sh -- cargo test --workspace --no-fail-fast: exit 0, filed with scripts/check-side-workspaces.sh's record (exit 0), which ran on this tree before its last edit, an edit that only removed git_in's GIT_INDEX_FILE branch; cargo clippy --workspace --all-targets -D warnings and cargo fmt --check clean"
+      ],
+      "impact_refs": [
+        "atomic-store-mutate-api"
+      ],
+      "carry_forward_bullets": [
+        "the hosted outside-reach red on the Ubuntu 26.04 image (four reaches into /include/c++) is paid in the next round"
+      ],
+      "verification_runs": [
+        {
+          "command": "cargo test --workspace --no-fail-fast",
+          "exit_code": 0,
+          "log": "20261108T092429Z-root-1311394.log"
+        },
+        {
+          "command": "bash scripts/check-side-workspaces.sh",
+          "exit_code": 0,
+          "log": "20261108T090452Z-side-897705.log"
+        }
+      ]
+    },
     "Round 252": {
       "decision_summary": "Parser CommonMark conformance — recognize indented fenced code blocks (§98) and require whitespace after ATX hash sequence (§62)",
       "changes_bullets": [

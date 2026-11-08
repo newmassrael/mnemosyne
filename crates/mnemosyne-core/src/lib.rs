@@ -955,6 +955,33 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Round 1346 — `git`, asked about the repository that holds `dir`, from `dir`.
+///
+/// THE ONE WAY this workspace's programs ask git about a tree. Each caller names the
+/// directory whose repository it means (the atomic store's, the workspace root) and
+/// runs git there, so git finds the repository by looking up from `dir`. That only
+/// holds when nothing above us has already told git where the repository is: a git
+/// hook in a linked worktree runs with `GIT_DIR` exported (measured; a plain
+/// clone's does not), and with `GIT_DIR` set and no work tree git takes the CURRENT DIRECTORY as the top of
+/// the work tree. A question asked from `docs/.atomic` then resolves `./name`
+/// against the repository root, finds nothing at HEAD, and the validator reported
+/// "no committed store at HEAD" on every commit made through the pre-commit hook,
+/// while the same command typed at a shell answered.
+///
+/// So the two variables that LOCATE a repository are not inherited: `dir` is the
+/// location. `GIT_INDEX_FILE` is left as it is: inside a hook it names the index
+/// the commit is being made from (`.git/index` for a plain commit, an absolute
+/// temporary one for `commit -a` and `commit -- <paths>`), and git resolves a
+/// relative one against the top of the work tree it found, not against the
+/// directory it was started in (measured from a subdirectory: the same index).
+pub fn git_in(dir: &Path) -> std::process::Command {
+    let mut git = std::process::Command::new("git");
+    git.current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE");
+    git
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -139,8 +139,7 @@ pub fn revision_in(dir: &std::path::Path) -> String {
     // `git describe --dirty` used. Untracked files are deliberately NOT dirty:
     // they are not part of the build's provenance and would make every stray
     // scratch file rewrite the stamp.
-    let clean = std::process::Command::new("git")
-        .current_dir(dir)
+    let clean = git_in(dir)
         .args(["diff", "--quiet", "HEAD"])
         .status()
         .map(|s| s.success())
@@ -159,9 +158,23 @@ fn run_git(args: &[&str]) -> Option<String> {
     run_git_in(std::path::Path::new("."), args)
 }
 
+/// Round 1346 — `git` asked from `dir` about the repository that holds it, with
+/// the variables that LOCATE a repository not inherited: `mnemosyne_core::git_in`'s
+/// rule, kept here as its own copy because this crate is built for every build
+/// script and has no dependencies. A build that a git hook runs (pre-push builds
+/// and lints) inherits the hook's `GIT_DIR`, and with it git takes the build
+/// script's directory as the top of the work tree, so every tracked file outside
+/// it read as deleted and the stamp said `-dirty` of a clean tree.
+fn git_in(dir: &std::path::Path) -> std::process::Command {
+    let mut git = std::process::Command::new("git");
+    git.current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE");
+    git
+}
+
 fn run_git_in(dir: &std::path::Path, args: &[&str]) -> Option<String> {
-    std::process::Command::new("git")
-        .current_dir(dir)
+    git_in(dir)
         .args(args)
         .output()
         .ok()

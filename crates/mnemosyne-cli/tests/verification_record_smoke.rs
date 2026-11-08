@@ -841,3 +841,53 @@ fn a_sealed_ledger_is_read_whole_at_every_revision() {
         "the rejection does not name the entry: {said}"
     );
 }
+
+/// THE CHECK READS THE SAME COMMITTED STORE INSIDE A GIT HOOK AS AT A SHELL.
+///
+/// Round 1346's subject. A hook in a linked worktree runs with `GIT_DIR`
+/// exported, from the top of the work tree; the check asks git from the store's
+/// own directory, and with `GIT_DIR` inherited git took that directory as the top
+/// of the work tree, found no store at HEAD and printed UNDECIDABLE on every
+/// commit the pre-commit hook judged. Both spellings are put to the wire: the
+/// absolute one a linked worktree's hook gets and a relative `.git` as a caller
+/// may set it. The shell run without the variable is the control: the same tree,
+/// the same line.
+#[test]
+fn the_check_reads_the_committed_store_under_a_hooks_git_dir() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path();
+    adopted(ws);
+    assert!(append(
+        ws,
+        "Round 1317",
+        &["--record-verification", "logs/root.log"]
+    )
+    .status
+    .success());
+
+    let control = record_line(ws);
+    assert!(
+        control.contains("1 uncommitted"),
+        "the control does not measure the entry, so the hook runs below prove \
+         nothing: {control}"
+    );
+    let absolute = ws.join(".git");
+    for git_dir in [absolute.as_os_str(), std::ffi::OsStr::new(".git")] {
+        let out = Command::new(cli_binary())
+            .arg("validate-workspace")
+            .current_dir(ws)
+            .env("GIT_DIR", git_dir)
+            .output()
+            .expect("cli exec");
+        let line = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find(|l| l.starts_with("verification records:"))
+            .unwrap_or_default()
+            .to_string();
+        assert_eq!(
+            line, control,
+            "with GIT_DIR={git_dir:?} the check read another committed store than \
+             the shell does"
+        );
+    }
+}

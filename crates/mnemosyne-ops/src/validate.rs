@@ -1124,9 +1124,8 @@ struct StoreView {
 
 /// One file as `rev` committed it, by its path relative to `dir`.
 fn git_show(dir: &Path, rev: &str, relative: &str) -> Result<Vec<u8>, String> {
-    let out = std::process::Command::new("git")
+    let out = mnemosyne_core::git_in(dir)
         .args(["show", &format!("{rev}:./{relative}")])
-        .current_dir(dir)
         .output()
         .map_err(|_| "git is not runnable here".to_string())?;
     if !out.status.success() {
@@ -1207,9 +1206,8 @@ fn git_census_report(
 ) -> Option<Vec<mnemosyne_atomic::PopulationCensus>> {
     let path = crate::workspace_census_report_path(workspace_root).ok()??;
     let (dir, name) = (path.parent()?, path.file_name()?);
-    let out = std::process::Command::new("git")
+    let out = mnemosyne_core::git_in(dir)
         .args(["show", &format!("{rev}:./{}", name.to_string_lossy())])
-        .current_dir(dir)
         .output()
         .ok()?;
     if !out.status.success() {

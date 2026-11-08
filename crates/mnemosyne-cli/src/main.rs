@@ -2289,7 +2289,7 @@ fn collect_recent_commit_round_labels(root: &std::path::Path, max_commits: usize
     // behaviour is unchanged. In a multi-workspace mono-repo a `(R<n>)`
     // label on a commit that only touched a *sibling* workspace no longer
     // bleeds in and false-flags this workspace's ledger as missing it.
-    let output = std::process::Command::new("git")
+    let output = mnemosyne_core::git_in(root)
         .args([
             "log",
             &format!("--max-count={}", max_commits),
@@ -2297,7 +2297,6 @@ fn collect_recent_commit_round_labels(root: &std::path::Path, max_commits: usize
             "--",
             ".",
         ])
-        .current_dir(root)
         .output();
     let output = match output {
         Ok(o) if o.status.success() => o,

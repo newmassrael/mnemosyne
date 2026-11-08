@@ -3938,11 +3938,10 @@ fn ls_files_others_among(
     let mut args = vec!["ls-files", "--others"];
     args.extend_from_slice(extra);
     args.extend_from_slice(&["--exclude-standard", "-z"]);
-    let output = std::process::Command::new("git")
+    let output = mnemosyne_core::git_in(root)
         .args(&args)
         .arg("--")
         .args(&pathspecs)
-        .current_dir(root)
         .output();
     let output = match output {
         Ok(o) if o.status.success() => o,
@@ -4068,9 +4067,8 @@ impl NumberingOriginAxis {
     /// aborting a validate run.
     #[must_use]
     pub fn derive(root: &Path) -> Self {
-        let output = std::process::Command::new("git")
+        let output = mnemosyne_core::git_in(root)
             .args(["ls-files", "--stage", "-z"])
-            .current_dir(root)
             .output();
         let output = match output {
             Ok(o) if o.status.success() => o,
