@@ -12719,6 +12719,37 @@
         }
       ]
     },
+    "Round 1345 — a sealed ledger is read whole at every git revision the checks ask about": {
+      "decision_summary": "A sealed ledger is read whole at every git revision the validators ask about. The checks that judge what a commit adds (verification records, census contemporaneity) asked git for the store at HEAD and HEAD~1 and read that revision's main file alone. Once a store seals its ledger (Round 1344) the main file holds only the open tail, so every sealed entry read as not committed: a frozen entry that claims a run in prose and files none would be judged as if this commit were adding it, and a ledger whose only recorded runs had been sealed would read as one that never adopted the record. The committed store is now read through the same splice load uses, fed from the same revision: each segment's bytes come from git at that revision, and the sha256 the main file pins, the schema generation and the no-entry-twice rule are checked as at load. A segment that cannot be read is a reason the check could not decide, never a shorter ledger.",
+      "changes_bullets": [
+        "mnemosyne-atomic ledger_layout: one splice (splice_with) over a byte reader; load reads segments from disk, and the new public splice_ledger_segments_from reads them from any source",
+        "mnemosyne-ops validate: git_committed_store reads a revision's main file and splices its segments from the same revision; git_store_view, git_store_entries and the census check's HEAD read go through it, and an unreadable store names its reason",
+        "verification_record_smoke: a_sealed_ledger_is_read_whole_at_every_revision seals a fixture at two entries and checks both directions (a sealed pre-record entry stays out of reach, a record adopted only in a segment still binds the tip commit)"
+      ],
+      "verification_bullets": [
+        "cargo test -p mnemosyne-cli --test all for verification_record_smoke and population_census_smoke on the build host: every case passed, a_sealed_ledger_is_read_whole_at_every_revision among them",
+        "scripts/verify.sh -- cargo test --workspace --no-fail-fast (2243 passed, 0 failed) and scripts/check-side-workspaces.sh: exit 0, both records filed; cargo clippy --workspace --all-targets -D warnings and cargo fmt --check clean",
+        "the sealed watching-zenoh store reads its verification line as off before and after (it has not adopted the record); this store's line is unchanged"
+      ],
+      "impact_refs": [
+        "atomic-store-mutate-api"
+      ],
+      "carry_forward_bullets": [
+        "watching-zenoh moves its pin to this revision; its store is sealed and has not adopted the verification record, so its line reads \"off\" before and after, and the fix is what keeps it right once it adopts"
+      ],
+      "verification_runs": [
+        {
+          "command": "cargo test --workspace --no-fail-fast",
+          "exit_code": 0,
+          "log": "20261108T053408Z-root-3221898.log"
+        },
+        {
+          "command": "bash scripts/check-side-workspaces.sh",
+          "exit_code": 0,
+          "log": "20261108T055650Z-side-3772996.log"
+        }
+      ]
+    },
     "Round 252": {
       "decision_summary": "Parser CommonMark conformance — recognize indented fenced code blocks (§98) and require whitespace after ATX hash sequence (§62)",
       "changes_bullets": [

@@ -815,26 +815,10 @@ fn census_contemporaneity(
     let (Some(dir), Some(name)) = (sidecar.parent(), sidecar.file_name()) else {
         return undecidable("the atomic sidecar has no parent directory to ask git from");
     };
-    let out = std::process::Command::new("git")
-        .args(["show", &format!("HEAD:./{}", name.to_string_lossy())])
-        .current_dir(dir)
-        .output();
-    let Ok(out) = out else {
-        return undecidable("git is not runnable here");
+    let already: BTreeSet<String> = match git_store_entries(dir, name, "HEAD") {
+        Ok(ids) => ids,
+        Err(why) => return undecidable(&why),
     };
-    if !out.status.success() {
-        return undecidable(
-            "git has no committed store at HEAD (outside a repository, or before the first commit)",
-        );
-    }
-    let Ok(committed) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
-        return undecidable("the store committed at HEAD does not parse as JSON");
-    };
-    let already: BTreeSet<String> = committed
-        .get("changelog_entries")
-        .and_then(|v| v.as_object())
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default();
 
     // Round 982 — the entries the TIP COMMIT added, and the report as that
     // commit left it. This is the arm that needs no pre-commit hook: a consumer
@@ -843,7 +827,7 @@ fn census_contemporaneity(
     // the report say when THIS entry landed" for an arbitrary entry is a pickaxe
     // walk over every revision of a multi-megabyte store, and a gate that costs
     // that gets turned off.
-    let previous: Option<BTreeSet<String>> = git_store_entries(dir, name, "HEAD~1");
+    let previous: Option<BTreeSet<String>> = git_store_entries(dir, name, "HEAD~1").ok();
     let head_report: Option<Vec<mnemosyne_atomic::PopulationCensus>> =
         git_census_report(workspace_root, "HEAD");
 
@@ -1072,12 +1056,11 @@ fn verification_records(
     let (Some(dir), Some(name)) = (sidecar.parent(), sidecar.file_name()) else {
         return undecidable("the atomic sidecar has no parent directory to ask git from");
     };
-    let Some(head) = git_store_view(dir, name, "HEAD") else {
-        return undecidable(
-            "git has no committed store at HEAD (outside a repository, or before the first commit)",
-        );
+    let head = match git_store_view(dir, name, "HEAD") {
+        Ok(head) => head,
+        Err(why) => return undecidable(&why),
     };
-    let previous: Option<StoreView> = git_store_view(dir, name, "HEAD~1");
+    let previous: Option<StoreView> = git_store_view(dir, name, "HEAD~1").ok();
     let binds_the_tip = previous.as_ref().is_some_and(|p| p.adopted);
     if !head.adopted && !binds_the_tip {
         return not_adopted(total_claiming, recording);
@@ -1139,19 +1122,52 @@ struct StoreView {
     adopted: bool,
 }
 
-/// [`StoreView`] for `rev`, or `None` when that revision has no readable store.
-fn git_store_view(dir: &Path, name: &std::ffi::OsStr, rev: &str) -> Option<StoreView> {
+/// One file as `rev` committed it, by its path relative to `dir`.
+fn git_show(dir: &Path, rev: &str, relative: &str) -> Result<Vec<u8>, String> {
     let out = std::process::Command::new("git")
-        .args(["show", &format!("{rev}:./{}", name.to_string_lossy())])
+        .args(["show", &format!("{rev}:./{relative}")])
         .current_dir(dir)
         .output()
-        .ok()?;
+        .map_err(|_| "git is not runnable here".to_string())?;
     if !out.status.success() {
-        return None;
+        return Err(format!(
+            "git has no committed `{relative}` at {rev} (outside a repository, or before \
+             the first commit)"
+        ));
     }
-    let store: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    Ok(out.stdout)
+}
+
+/// Round 1345 — the store `rev` committed, as the ONE ledger it is: the main file,
+/// with every segment it had sealed spliced in from the same revision.
+///
+/// The three readers of a committed store (which entries a revision held, whether
+/// it had adopted the verification record, which entries the tip commit added)
+/// each read the main file alone, and a sealed store's main file holds only its
+/// open tail. Every sealed entry then read as not committed, so a frozen entry
+/// that claims a run in prose and files none (the 380 the record was measured on)
+/// would be judged as if this commit were adding it, and a ledger whose only
+/// recorded runs had been sealed would read as one that never adopted the record.
+/// A segment that cannot be read, or that disagrees with the sha256 the main file
+/// records, is not knowing, never a shorter ledger.
+fn git_committed_store(
+    dir: &Path,
+    name: &std::ffi::OsStr,
+    rev: &str,
+) -> Result<serde_json::Value, String> {
+    let main = git_show(dir, rev, &name.to_string_lossy())?;
+    let mut store: serde_json::Value = serde_json::from_slice(&main)
+        .map_err(|_| format!("the store committed at {rev} does not parse as JSON"))?;
+    mnemosyne_atomic::splice_ledger_segments_from(&mut store, |file| git_show(dir, rev, file))
+        .map_err(|e| format!("the ledger committed at {rev} cannot be read whole: {e}"))?;
+    Ok(store)
+}
+
+/// [`StoreView`] for `rev`, or why that revision has no readable store.
+fn git_store_view(dir: &Path, name: &std::ffi::OsStr, rev: &str) -> Result<StoreView, String> {
+    let store = git_committed_store(dir, name, rev)?;
     let entries = store.get("changelog_entries").and_then(|v| v.as_object());
-    Some(StoreView {
+    Ok(StoreView {
         ids: entries
             .map(|o| o.keys().cloned().collect())
             .unwrap_or_default(),
@@ -1168,25 +1184,18 @@ fn git_store_view(dir: &Path, name: &std::ffi::OsStr, rev: &str) -> Option<Store
     })
 }
 
-/// The changelog entry ids a committed store holds at `rev`, or `None` when
-/// that revision has no readable store (Round 982).
-fn git_store_entries(dir: &Path, name: &std::ffi::OsStr, rev: &str) -> Option<BTreeSet<String>> {
-    let out = std::process::Command::new("git")
-        .args(["show", &format!("{rev}:./{}", name.to_string_lossy())])
-        .current_dir(dir)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let store: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    Some(
-        store
-            .get("changelog_entries")
-            .and_then(|v| v.as_object())
-            .map(|o| o.keys().cloned().collect())
-            .unwrap_or_default(),
-    )
+/// The changelog entry ids a committed store holds at `rev`, or why that
+/// revision has no readable store (Round 982).
+fn git_store_entries(
+    dir: &Path,
+    name: &std::ffi::OsStr,
+    rev: &str,
+) -> Result<BTreeSet<String>, String> {
+    Ok(git_committed_store(dir, name, rev)?
+        .get("changelog_entries")
+        .and_then(|v| v.as_object())
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default())
 }
 
 /// The census report as `rev` left it, or `None` when that revision has none

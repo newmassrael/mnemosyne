@@ -728,3 +728,116 @@ fn adoption_does_not_reach_back_to_what_was_already_written() {
          record: {said}"
     );
 }
+
+/// The sealed segment files a workspace's committed ledger has, by name.
+fn sealed_segments(ws: &Path) -> Vec<String> {
+    let dir = ws.join("docs/.atomic/ledger");
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .map(|it| {
+            it.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// A SEALED LEDGER IS STILL THE WHOLE LEDGER AT EVERY REVISION THE CHECK READS.
+///
+/// Round 1345's subject. The check asks git which entries HEAD and HEAD~1 held,
+/// and it read each revision's main file alone; once a store seals its ledger
+/// (Round 1344) the main file holds only the open tail. Both directions of that
+/// misreading are put to the wire here, from one workspace sealed at two entries:
+///
+/// 1. a frozen entry written before the record existed, now in a segment, must
+///    stay out of reach rather than be judged as if this commit were adding it;
+/// 2. a ledger whose only recorded runs are sealed has still adopted the record,
+///    so an entry the tip commit adds without its run is caught.
+#[test]
+fn a_sealed_ledger_is_read_whole_at_every_revision() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path();
+    write_workspace(ws);
+    write_prose(ws, true);
+    fs::write(
+        ws.join("logs/root.log"),
+        record("cargo test --workspace", 0),
+    )
+    .unwrap();
+    git(ws, &["init", "--quiet"]);
+    commit_all(ws, "baseline");
+
+    // A round from before the record, then the adopting round and one after it.
+    assert!(append(ws, "Round 1315", &[]).status.success());
+    commit_all(ws, "a round from before the record existed");
+    for entry in ["Round 1316", "Round 1317"] {
+        assert!(
+            append(ws, entry, &["--record-verification", "logs/root.log"])
+                .status
+                .success()
+        );
+        commit_all(ws, entry);
+    }
+    let out = run(
+        ws,
+        &[
+            "set-ledger-segmentation",
+            "--entries",
+            "2",
+            "--reason",
+            "seal the fixture's ledger",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "set-ledger-segmentation: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    commit_all(ws, "seal the ledger");
+    assert_eq!(
+        sealed_segments(ws).len(),
+        1,
+        "the fixture did not seal, so nothing below reads a segment"
+    );
+
+    // Direction 1: the sealed pre-record entry is frozen history, not an addition.
+    let (ok, said) = validated(ws);
+    assert!(
+        ok,
+        "sealing the ledger made a frozen entry a violation: {said}"
+    );
+    let line = record_line(ws);
+    assert!(
+        line.contains("0 uncommitted") && line.contains("3 older than this check walks"),
+        "the sealed entries were not read as committed: {line}"
+    );
+
+    // Direction 2: seal the recorded rounds too, so the open tail files no run.
+    write_prose(ws, false);
+    for entry in ["Round 1318", "Round 1319"] {
+        assert!(append(ws, entry, &[]).status.success());
+    }
+    commit_all(ws, "two rounds that claim no run");
+    assert_eq!(
+        sealed_segments(ws).len(),
+        2,
+        "the recorded rounds were not sealed, so direction 2 proves nothing"
+    );
+    let (ok, said) = validated(ws);
+    assert!(ok, "rounds that claim no run were rejected: {said}");
+
+    write_prose(ws, true);
+    assert!(append(ws, "Round 1320", &[]).status.success());
+    commit_all(ws, "a round that claims a run and files none");
+    let (ok, said) = validated(ws);
+    assert!(
+        !ok,
+        "the record was adopted in a sealed segment and the tip commit's entry \
+         that files no run passed: {said}"
+    );
+    assert!(
+        said.contains("Round 1320"),
+        "the rejection does not name the entry: {said}"
+    );
+}

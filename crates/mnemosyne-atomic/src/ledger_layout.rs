@@ -102,6 +102,39 @@ pub(crate) fn splice_segments(
     raw: &mut Value,
     on_disk_version: u32,
 ) -> Result<Vec<BTreeSet<String>>, AtomicStoreError> {
+    let dir = base_dir(main);
+    splice_with(raw, on_disk_version, |file| {
+        fs::read(dir.join(file)).map_err(|e| e.to_string())
+    })
+}
+
+/// Round 1345 — splice a sealed ledger whose bytes are not the working tree's: a
+/// store as a git revision committed it, read by the validators that judge what a
+/// commit added. `read` is handed each segment's path relative to the main file's
+/// directory and returns that file's bytes from the same source the main file came
+/// from. The checks are [`splice_segments`]' own (the sha256 the main file records,
+/// the schema generation, no entry held twice), because a revision's ledger is the
+/// same record as the working tree's, only older: reading the main file alone sees
+/// a sealed store's open tail and nothing before it.
+pub fn splice_ledger_segments_from(
+    raw: &mut Value,
+    read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<(), AtomicStoreError> {
+    let on_disk_version = raw
+        .get("schema_version")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| segment_error("?", "the main file states no schema_version"))?;
+    splice_with(raw, on_disk_version, read).map(|_| ())
+}
+
+/// The one splice: every segment the raw main document lists, fetched through
+/// `read`, checked against its row and merged into `changelog_entries`.
+fn splice_with(
+    raw: &mut Value,
+    on_disk_version: u32,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<Vec<BTreeSet<String>>, AtomicStoreError> {
     let Some(segments) = raw
         .get("ledger_layout")
         .and_then(|l| l.get("segments"))
@@ -110,7 +143,6 @@ pub(crate) fn splice_segments(
     else {
         return Ok(Vec::new());
     };
-    let dir = base_dir(main);
     let mut all_ids = Vec::with_capacity(segments.len());
     for segment in &segments {
         let file = segment
@@ -118,8 +150,8 @@ pub(crate) fn splice_segments(
             .and_then(Value::as_str)
             .ok_or_else(|| segment_error("?", "a segment row names no file"))?;
         let want = segment.get("sha256").and_then(Value::as_str).unwrap_or("");
-        let bytes = fs::read(dir.join(file))
-            .map_err(|e| segment_error(file, format!("it cannot be read: {e}")))?;
+        let bytes =
+            read(file).map_err(|e| segment_error(file, format!("it cannot be read: {e}")))?;
         let got = sha256_hex(&bytes);
         if got != want {
             return Err(segment_error(

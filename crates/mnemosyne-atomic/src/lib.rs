@@ -32,7 +32,7 @@
 
 pub mod generations;
 mod ledger_layout;
-pub use ledger_layout::{LedgerLayout, LedgerSegment};
+pub use ledger_layout::{splice_ledger_segments_from, LedgerLayout, LedgerSegment};
 pub mod project;
 pub mod redact;
 pub use generations::{crossed_by, crossing_note, Cost, Generation, CURRENT_SCHEMA_VERSION};
