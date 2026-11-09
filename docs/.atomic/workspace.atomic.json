@@ -12782,6 +12782,37 @@
         }
       ]
     },
+    "Round 1347 — the outside-reach census follows the traced machine's directory links": {
+      "decision_summary": "The outside-reach census follows the traced machine's top-level directory links when it resolves a name. Its first hosted run on an Ubuntu 26.04 image failed with four undeclared reaches by the cargo driver into /include/c++/14, /include/c++/15 and their x86_64-linux-gnu twins. A C++ driver started as /bin/... searches /bin/../lib/gcc/x86_64-linux-gnu/15/../../../../include/c++/15; on a merged-/usr system /bin is usr/bin and /lib is usr/lib, so the kernel lands in /usr/include/c++/15, inside the toolchain ground, while the lexical normalisation climbed out of /bin to / and named an /include no machine has. The image before it had no C++ headers for those versions, so the same names failed and were never traced. The reader now takes the links as part of the ground, read by the program from the machine it runs on, which is the traced one because the workflow pipes strace into it while the suite runs; normalisation follows a link the way the kernel does and stays lexical everywhere else. Nothing is declared or excused for /include: a machine whose /bin is a directory still reports the same name as a reach.",
+      "changes_bullets": [
+        "tools/outside-reach: Ground.links, normalise follows them, resolve and the launch directory pass them; main reads /bin, /sbin, /lib, /lib32, /lib64 and /libx32 as links of the running machine",
+        "reading.rs: a_name_through_a_directory_link_climbs_out_of_the_target, with the unmerged machine as its control; the two existing grounds name no links"
+      ],
+      "verification_bullets": [
+        "reproduced on an ubuntu:26.04 container: gcc 15 and clang 18 select GCC 15 under /usr/lib/gcc and /usr/bin/../lib/gcc, /bin and /lib are links to usr/bin and usr/lib, so a driver started as /bin/... names /bin/../lib/gcc/x86_64-linux-gnu/15/../../../../include/c++/15, which only the link makes /usr/include",
+        "tools/outside-reach tests on the build host: 30 passed, a_name_through_a_directory_link_climbs_out_of_the_target among them with its unmerged control",
+        "the injection sweep of tools/outside-reach (injection-harness sweep): every injection reds exactly its expected set, the new a-directory-link-is-not-followed among them; the two anchors this round moved were re-pointed, and the firings record follows",
+        "scripts/check-side-workspaces.sh through scripts/verify.sh: exit 0 over the 26 side workspaces; the root record is Round 1346's"
+      ],
+      "impact_refs": [
+        "atomic-store-mutate-api"
+      ],
+      "carry_forward_bullets": [
+        "the next hosted run on the Ubuntu 26.04 image re-measures the census; a reach it still finds is a finding of its own"
+      ],
+      "verification_runs": [
+        {
+          "command": "cargo test --workspace --no-fail-fast",
+          "exit_code": 0,
+          "log": "20261108T092429Z-root-1311394.log"
+        },
+        {
+          "command": "bash scripts/check-side-workspaces.sh",
+          "exit_code": 0,
+          "log": "20261108T090452Z-side-897705.log"
+        }
+      ]
+    },
     "Round 252": {
       "decision_summary": "Parser CommonMark conformance — recognize indented fenced code blocks (§98) and require whitespace after ATX hash sequence (§62)",
       "changes_bullets": [

@@ -70,7 +70,7 @@
       "edits": [
         {
           "file": "tools/outside-reach/src/lib.rs",
-          "from": "                *traced.entry(id).or_default().cwd.borrow_mut() = Some(normalise(dir));",
+          "from": "                *traced.entry(id).or_default().cwd.borrow_mut() =\n                    Some(normalise(dir, &ground.links));",
           "to": "                let _ = dir;"
         }
       ],
@@ -274,8 +274,8 @@
       "edits": [
         {
           "file": "tools/outside-reach/src/lib.rs",
-          "from": "                match me.resolve(base, named) {\n                    Some(path) => {\n                        if !ground.holds(&path) {\n                            me.outside.insert(path);\n                        }\n                    }\n                    None => me.unresolved.note(base, name, named),\n                }",
-          "to": "                match me.resolve(base, named) {\n                    Some(_) => {}\n                    None => me.unresolved.note(base, name, named),\n                }"
+          "from": "                match me.resolve(base, named, &ground.links) {\n                    Some(path) => {\n                        if !ground.holds(&path) {\n                            me.outside.insert(path);\n                        }\n                    }\n                    None => me.unresolved.note(base, name, named),\n                }",
+          "to": "                match me.resolve(base, named, &ground.links) {\n                    Some(_) => {}\n                    None => me.unresolved.note(base, name, named),\n                }"
         }
       ],
       "expect_red": [
@@ -333,6 +333,20 @@
       ],
       "expect_red": [
         "the_census_answers_empty_clean_and_finding_as_three_different_statuses"
+      ]
+    },
+    {
+      "name": "a-directory-link-is-not-followed",
+      "why": "R1347: a C++ driver started as `/bin/…` names its headers through `/bin/../lib/gcc/…/../../../../include`, and only the merged `/bin -> usr/bin` makes that `/usr/include`. A normalisation that read the links it was given and did not follow them is the lexical one again, and it reported four reaches into an `/include` no machine has on the first Ubuntu 26.04 runner",
+      "edits": [
+        {
+          "file": "tools/outside-reach/src/lib.rs",
+          "from": "                if let Some((_, target)) = links.iter().find(|(link, _)| *link == out) {\n                    out = target.clone();\n                }",
+          "to": "                let _ = links;"
+        }
+      ],
+      "expect_red": [
+        "a_name_through_a_directory_link_climbs_out_of_the_target"
       ]
     }
   ]

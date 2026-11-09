@@ -163,6 +163,11 @@ pub struct Ground {
     /// one of these is NOT excused, because `/home/<user>` sits above
     /// `~/.cargo` and excusing it would hide every dotfile beside it.
     pub toolchain: Vec<PathBuf>,
+    /// The traced machine's directory SYMLINKS a name may pass through, as
+    /// `(link, target)`, both absolute: on a merged-`/usr` system `/bin` is
+    /// `/usr/bin` and `/lib` is `/usr/lib`. [`normalise`] follows them the way
+    /// the kernel does, so a `..` after one climbs out of its TARGET.
+    pub links: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Ground {
@@ -314,19 +319,32 @@ impl Census {
 /// /../lib/gcc` in the other. One of those two readings had to be wrong for
 /// both to be about one file.
 ///
-/// LEXICAL, AND THAT IS A DECISION WITH A COST. Resolving `..` without asking
-/// the filesystem is wrong exactly when a component is a SYMLINK, and this
-/// reader cannot ask: a trace is historical, the run is over, and the machine it
-/// ran on may not be this one. The alternative is to compare the unnormalised
-/// spelling, which is what produced eleven findings about the toolchain — a
-/// false finding is worse than a normalisation that is right about every path
-/// with no symlinked parent.
+/// LEXICAL, EXCEPT THROUGH THE LINKS IT IS GIVEN (R1347). Resolving `..`
+/// without asking the filesystem is wrong exactly when a component is a
+/// SYMLINK, and a trace is historical: the run is over and the machine it ran
+/// on may not be this one, so this reader does not ask. The caller hands it the
+/// traced machine's directory links instead ([`Ground::links`]), and each is
+/// followed as the kernel follows it: a name that reaches `link` stands at
+/// `target`, so a `..` after it climbs out of the target.
+///
+/// Measured on the first hosted run on an Ubuntu 26.04 image: a C++ driver
+/// started as `/bin/…` searches
+/// `/bin/../lib/gcc/x86_64-linux-gnu/15/../../../../include/c++/15`. The
+/// kernel reads `/bin` as `/usr/bin` and lands in `/usr/include/c++/15`; the
+/// lexical reading climbed out of `/bin` to `/` and reported four reaches
+/// into an `/include` that does not exist. The image before it had no C++
+/// headers for those versions, so the same names failed and were never traced.
 #[must_use]
-pub fn normalise(path: &Path) -> PathBuf {
+pub fn normalise(path: &Path, links: &[(PathBuf, PathBuf)]) -> PathBuf {
     let mut out = PathBuf::from("/");
     for component in path.components() {
         match component {
-            std::path::Component::Normal(name) => out.push(name),
+            std::path::Component::Normal(name) => {
+                out.push(name);
+                if let Some((_, target)) = links.iter().find(|(link, _)| *link == out) {
+                    out = target.clone();
+                }
+            }
             // `/..` IS `/`. Popping at the root is a no-op rather than an error,
             // which is what the kernel does with the same path.
             std::path::Component::ParentDir => {
@@ -647,19 +665,19 @@ struct Traced {
 impl Traced {
     /// The absolute path a name denotes, or nothing when the model does not
     /// know — which is the only alternative it is allowed to produce.
-    fn resolve(&self, base: Base, name: &str) -> Option<PathBuf> {
+    fn resolve(&self, base: Base, name: &str, links: &[(PathBuf, PathBuf)]) -> Option<PathBuf> {
         if name.starts_with('/') {
             // An absolute name ignores the descriptor, exactly as the kernel
             // does, so a run whose working directory is unknown still has every
             // absolute reach judged.
-            return Some(normalise(Path::new(name)));
+            return Some(normalise(Path::new(name), links));
         }
         let from = match base {
             Base::Working => self.cwd.borrow().clone()?,
             Base::Descriptor(fd) => self.files.borrow().get(&fd)?.at.clone(),
             Base::Unknown => return None,
         };
-        Some(normalise(&from.join(name)))
+        Some(normalise(&from.join(name), links))
     }
 }
 
@@ -695,7 +713,8 @@ pub fn read_stream(stream: impl BufRead, ground: &Ground, started_in: Option<&Pa
         if !seeded {
             seeded = true;
             if let Some(dir) = started_in {
-                *traced.entry(id).or_default().cwd.borrow_mut() = Some(normalise(dir));
+                *traced.entry(id).or_default().cwd.borrow_mut() =
+                    Some(normalise(dir, &ground.links));
             }
         }
         // `--- SIGCHLD …` and `+++ exited …` are events rather than calls.
@@ -795,7 +814,7 @@ pub fn read_stream(stream: impl BufRead, ground: &Ground, started_in: Option<&Pa
                 // A PROGRAM A RUN EXECUTES IS A FILE IT READ (R1233). This arm
                 // took the name and judged nothing, so a binary executed from
                 // outside the ground was a reach the census could not report.
-                match me.resolve(base, named) {
+                match me.resolve(base, named, &ground.links) {
                     Some(path) => {
                         if !ground.holds(&path) {
                             me.outside.insert(path);
@@ -912,7 +931,7 @@ pub fn read_stream(stream: impl BufRead, ground: &Ground, started_in: Option<&Pa
                 // reaches for want of this; `resolve` is where it happens now,
                 // because a name joined onto a descriptor's path is exactly
                 // where `..` arrives.
-                let resolved = me.resolve(base, named);
+                let resolved = me.resolve(base, named, &ground.links);
                 if name == "chdir" {
                     // Including when it is `None`, which is the same rule as
                     // `fchdir`: a directory this reader cannot name is unknown.

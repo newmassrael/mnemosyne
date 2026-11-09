@@ -19,7 +19,7 @@ use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use outside_reach::{judge, read_stream, DeclaredReach, Ground, Where, TRACE_FILTER};
+use outside_reach::{judge, normalise, read_stream, DeclaredReach, Ground, Where, TRACE_FILTER};
 
 /// The trees this repository's own suite reaches, and why each one.
 ///
@@ -253,6 +253,23 @@ fn main() -> ExitCode {
             toolchain.push(PathBuf::from(&home).join(under));
         }
     }
+    // R1347 — THE TOP-LEVEL DIRECTORY LINKS OF THE TRACED MACHINE, read from the
+    // machine this runs on, which is the traced one: the workflow pipes `strace`
+    // into this program while the suite runs (`-o "|…"`), so the trace and this
+    // reader share a filesystem. On a merged-`/usr` system these are `/bin ->
+    // usr/bin` and its siblings, and a C++ driver started as `/bin/…` names its
+    // headers through `/bin/../lib/gcc/…/../../../../include`, which only the
+    // link makes `/usr/include`. A name that is no link here contributes nothing.
+    let links: Vec<(PathBuf, PathBuf)> = ["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"]
+        .iter()
+        .filter_map(|link| {
+            let target = std::fs::read_link(link).ok()?;
+            Some((
+                PathBuf::from(link),
+                normalise(&Path::new("/").join(target), &[]),
+            ))
+        })
+        .collect();
     let ground = Ground {
         owned: vec![
             PathBuf::from(&repo),
@@ -260,6 +277,7 @@ fn main() -> ExitCode {
             PathBuf::from(&fixture),
         ],
         toolchain,
+        links,
     };
 
     // THE ONE FACT A RUN'S OWN SYSCALLS NEVER STATE. Optional, and its absence

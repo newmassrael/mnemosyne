@@ -24,6 +24,7 @@ fn ground() -> Ground {
             PathBuf::from("/fixture"),
         ],
         toolchain: vec![PathBuf::from("/usr"), PathBuf::from("/home/u/.cargo")],
+        links: Vec::new(),
     }
 }
 
@@ -559,6 +560,7 @@ fn a_path_written_through_its_own_parent_is_the_file_it_names() {
     let ground = Ground {
         owned: vec![PathBuf::from("/repo")],
         toolchain: vec![PathBuf::from("/lib"), PathBuf::from("/lib64")],
+        links: Vec::new(),
     };
     let census = read_stream(
         Cursor::new(
@@ -603,6 +605,53 @@ fn a_path_written_through_its_own_parent_is_the_file_it_names() {
     assert_eq!(
         census.trees(2).keys().collect::<Vec<_>>(),
         vec![&PathBuf::from("/elsewhere/crates")]
+    );
+}
+
+/// A `..` AFTER A DIRECTORY LINK CLIMBS OUT OF ITS TARGET (R1347).
+///
+/// Measured on the first hosted run on an Ubuntu 26.04 image: a C++ driver
+/// started as `/bin/…` searched
+/// `/bin/../lib/gcc/x86_64-linux-gnu/15/../../../../include/c++/15`, which the
+/// kernel reads through `/bin -> usr/bin` and `/lib -> usr/lib` as
+/// `/usr/include/c++/15`. The lexical reading climbed out of `/bin` to `/` and
+/// reported four reaches into an `/include` no machine has.
+///
+/// THE CONTROL is the same name with no links given: a machine whose `/bin` is a
+/// directory really does land in `/include`, and that is still a finding.
+#[test]
+fn a_name_through_a_directory_link_climbs_out_of_the_target() {
+    let name = "120 newfstatat(AT_FDCWD, \
+                \"/bin/../lib/gcc/x86_64-linux-gnu/15/../../../../include/c++/15\", \
+                {st_mode=S_IFDIR|0755, st_size=4096, ...}, 0) = 0\n";
+    let merged = Ground {
+        owned: vec![PathBuf::from("/repo")],
+        toolchain: vec![PathBuf::from("/usr")],
+        links: vec![
+            (PathBuf::from("/bin"), PathBuf::from("/usr/bin")),
+            (PathBuf::from("/lib"), PathBuf::from("/usr/lib")),
+        ],
+    };
+    let census = read_stream(Cursor::new(name.as_bytes()), &merged, None);
+    assert!(
+        census.reaches.is_empty(),
+        "a header directory reached through the merged `/bin` is the toolchain's: {:?}",
+        census.reaches
+    );
+    assert_eq!(census.lines, 1, "and the line was read, not skipped");
+
+    let unmerged = Ground {
+        links: Vec::new(),
+        ..merged
+    };
+    let census = read_stream(Cursor::new(name.as_bytes()), &unmerged, None);
+    let reached: Vec<&PathBuf> = census.reaches.values().flatten().collect();
+    assert_eq!(
+        reached,
+        vec![&PathBuf::from("/include/c++/15")],
+        "without the link the name leaves the ground, and is reported as what it \
+         names there: {:?}",
+        census.reaches
     );
 }
 
