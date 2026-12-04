@@ -287,6 +287,9 @@ mod report_spec_map_smoke;
 #[path = "resolver_corpus_laws.rs"]
 mod resolver_corpus_laws;
 
+#[path = "sequence_changelog_entries_smoke.rs"]
+mod sequence_changelog_entries_smoke;
+
 #[path = "side_table_wire_smoke.rs"]
 mod side_table_wire_smoke;
 

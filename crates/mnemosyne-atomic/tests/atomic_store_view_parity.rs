@@ -81,11 +81,16 @@ fn build_store() -> AtomicStore {
 }
 
 #[test]
-fn snapshot_changelog_entry_ids_match_keys() {
-    let store = build_store();
+fn snapshot_changelog_entries_match_keys_and_carry_their_seq() {
+    let mut store = build_store();
     let snapshot = store.snapshot();
-    assert!(snapshot.changelog_entry_ids.contains("Round 999"));
-    assert_eq!(snapshot.changelog_entry_ids.len(), 1);
+    assert_eq!(snapshot.changelog_entries.get("Round 999"), Some(&None));
+    assert_eq!(snapshot.changelog_entries.len(), 1);
+    store.changelog_entries.get_mut("Round 999").unwrap().seq = Some(999);
+    assert_eq!(
+        store.snapshot().changelog_entries.get("Round 999"),
+        Some(&Some(999))
+    );
 }
 
 #[test]

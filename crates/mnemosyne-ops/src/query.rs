@@ -158,47 +158,61 @@ pub fn list_changelog(
 /// answer to "does this round exist?" that citation hygiene must call instead
 /// of hand-matching strings.
 ///
-/// Composes the two owners: the citation rule
-/// ([`mnemosyne_validate::code_refs::normalize_entry_citation`], which knows a
-/// key may be short-form `Round 292` or long-form `Round 293 — <title>`) and
-/// the view projection ([`mnemosyne_query::changelog_entry`]). An EXACT key
-/// wins outright, so citing a key that carries a disambiguating suffix always
-/// resolves to itself.
+/// An EXACT key wins outright: a legacy key that carries a disambiguating
+/// suffix, and a pending entry's content id (Round 1349), each resolve to
+/// themselves. Otherwise the citation is normalized
+/// ([`mnemosyne_validate::code_refs::normalize_entry_citation`]) and matched
+/// against the name every entry answers to
+/// ([`mnemosyne_validate::code_refs::entry_citation_name`]): `<prefix><seq>`
+/// for a sequenced entry, the normalized key for a legacy label. A seq is unique
+/// (the sequencer stamps from the high water, and validate-workspace refuses a
+/// duplicate), so `Round N` names one entry through it.
 ///
-/// FAILS LOUD on ambiguity rather than picking one: `Round 311` when both
-/// `Round 311` and `Round 311aa` exist is not a verified citation, and a
-/// silently-arbitrary entry is the class of answer this round exists to kill.
+/// FAILS LOUD on ambiguity rather than picking one: `Round 311` when only
+/// sub-round labels `Round 311a` and `Round 311aa` exist is not a verified
+/// citation, and a silently-arbitrary entry is the class of answer this round
+/// exists to kill.
 pub fn query_changelog_entry(
     workspace_root: &Path,
     cited: &str,
 ) -> Result<ChangelogEntryView, OpError> {
     let store = load_atomic_store(workspace_root, None)?;
     let prefix = crate::workspace_entry_id_prefix(workspace_root)?;
-    if let Some(view) = mnemosyne_query::changelog_entry(&store, cited) {
+    resolve_changelog_citation(&store, &prefix, cited)
+}
+
+/// The resolver [`query_changelog_entry`] runs, on a store already loaded.
+pub fn resolve_changelog_citation(
+    store: &mnemosyne_atomic::AtomicStore,
+    prefix: &str,
+    cited: &str,
+) -> Result<ChangelogEntryView, OpError> {
+    if let Some(view) = mnemosyne_query::changelog_entry(store, cited) {
         return Ok(view);
     }
-    let want = mnemosyne_validate::code_refs::normalize_entry_citation(&prefix, cited).ok_or_else(
+    let want = mnemosyne_validate::code_refs::normalize_entry_citation(prefix, cited).ok_or_else(
         || {
             OpError::Other(format!(
-                "`{}` is not a `{}<number>` citation — this names a round, e.g. `{}625`",
+                "`{}` is neither an entry id in the store nor a `{}<number>` citation — this names a round, e.g. `{}625`",
                 cited, prefix, prefix
             ))
         },
     )?;
     let hits: Vec<&String> = store
         .changelog_entries
-        .keys()
-        .filter(|k| {
-            mnemosyne_validate::code_refs::normalize_entry_citation(&prefix, k).as_deref()
+        .iter()
+        .filter(|(k, e)| {
+            mnemosyne_validate::code_refs::entry_citation_name(prefix, k, e.seq).as_deref()
                 == Some(want.as_str())
         })
+        .map(|(k, _)| k)
         .collect();
     match hits.as_slice() {
         [] => Err(OpError::Other(format!(
-            "`{}` is not in the atomic store — the ledger is the decision SSOT, so an absent round is a HALLUCINATED citation: do not write it. (Rounds predating the ledger's first entry are off-main and equally unwritable.)",
+            "`{}` is not in the atomic store — the ledger is the decision SSOT, so an absent round is a HALLUCINATED citation: do not write it. (Rounds predating the ledger's first entry are off-main and equally unwritable; an entry not yet sequenced is cited by its content id.)",
             want
         ))),
-        [only] => Ok(mnemosyne_query::changelog_entry(&store, only)
+        [only] => Ok(mnemosyne_query::changelog_entry(store, only)
             .expect("key came from this store's own map")),
         many => Err(OpError::Other(format!(
             "`{}` is AMBIGUOUS — it resolves to {} entries ({}). Cite the exact key.",
@@ -270,4 +284,69 @@ pub fn query_inventory(
         ))
     })?;
     Ok(InventoryEntryView::of(inventory_id, entry))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mnemosyne_atomic::AtomicChangelogEntry;
+
+    fn entry(summary: &str, seq: Option<u64>) -> AtomicChangelogEntry {
+        AtomicChangelogEntry {
+            seq,
+            decision_summary: Some(summary.into()),
+            ..Default::default()
+        }
+    }
+
+    fn resolved(store: &AtomicStore, cited: &str) -> Result<String, String> {
+        resolve_changelog_citation(store, "Round ", cited)
+            .map(|v| v.atomic_decision_summary.unwrap_or_default())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Round 1349 — one resolver over all three positions: a `Round N` names a
+    /// seq whatever the key; an exact key (a content id, a legacy label) names
+    /// itself; a round only labels share is ambiguous, as it was before.
+    #[test]
+    fn a_citation_resolves_through_the_seq_or_the_exact_key() {
+        let mut store = AtomicStore::new();
+        for (k, e) in [
+            (
+                "Round 293 — a titled key",
+                entry("migrated titled", Some(293)),
+            ),
+            ("Round 568", entry("migrated bare", Some(568))),
+            (
+                "E-00000000000000aa",
+                entry("stamped content id", Some(1349)),
+            ),
+            ("E-00000000000000bb", entry("pending content id", None)),
+            ("Round 311a", entry("label a", None)),
+            ("Round 311aa", entry("label aa", None)),
+        ] {
+            store.changelog_entries.insert(k.to_string(), e);
+        }
+        assert_eq!(resolved(&store, "Round 293").unwrap(), "migrated titled");
+        assert_eq!(resolved(&store, "Round 568").unwrap(), "migrated bare");
+        assert_eq!(
+            resolved(&store, "Round 1349").unwrap(),
+            "stamped content id"
+        );
+        assert_eq!(
+            resolved(&store, "E-00000000000000aa").unwrap(),
+            "stamped content id"
+        );
+        assert_eq!(
+            resolved(&store, "E-00000000000000bb").unwrap(),
+            "pending content id"
+        );
+        assert_eq!(resolved(&store, "Round 311aa").unwrap(), "label aa");
+        assert!(resolved(&store, "Round 311")
+            .unwrap_err()
+            .contains("AMBIGUOUS"));
+        assert!(resolved(&store, "Round 1350")
+            .unwrap_err()
+            .contains("HALLUCINATED"));
+    }
 }

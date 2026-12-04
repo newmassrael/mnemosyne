@@ -51,7 +51,11 @@ no doc list to resolve against.)
 
 ## Adding a new ChangelogEntry
 
-1. Pick a monotonic `entry_id` (e.g. next `Round N` or `ADR-NNNN`).
+1. Do not pick an id. The entry is keyed by a content id derived from its
+   body and returned as `target_id` (e.g. `E-428bf70e12c340e5`), and it is
+   PENDING until a sequencer stamps its round (`seq`) with
+   `mnemosyne-cli sequence-changelog-entries`. Before that, cite it by its
+   content id; after, `Round <seq>` resolves to it (Round 1349).
 2. Provide:
    - `decision_summary` — 1 sentence headline
    - `changes_bullets` — what changed (file paths, primitives, etc.)
@@ -59,7 +63,8 @@ no doc list to resolve against.)
    - `impact_refs` — `§A,§B` of affected sections
    - `carry_forward_bullets` — anything pending for next round
 3. Call `append_changelog_entry`.
-4. Run `validate_workspace`.
+4. Run `validate_workspace`. A queue's integrator (or, in a repository
+   with no queue, the committer) then runs `sequence-changelog-entries`.
 
 ## When validate_workspace fails
 

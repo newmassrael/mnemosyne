@@ -1027,6 +1027,23 @@ pub const GENERATIONS: &[Generation] = &[
         migrate: Some(crate::ledger_layout::migrate_publishable_absent_is_empty),
         probe: Probe::NotBreaking,
     },
+    // v49→v50 separates an entry's identity from its order (Round 1349,
+    // `ledger_seq`). A new entry is keyed by a content id derived from its audit
+    // half and holds `AtomicChangelogEntry.seq`, the round, written once by the
+    // sequencer when it lands. The rewrite gives every legacy key that IS a round
+    // (`Round N`, `Round N <title>`) the seq `N` and changes nothing else in the
+    // entry; a sub-round label keeps no seq, and stays cited and ordered by its own
+    // key. NotBreaking: a v49 store loads and every citation resolves to the entry
+    // it named before. A pre-R1349 binary reading a v50 store hits the monotone
+    // `> CURRENT` guard rather than dropping every seq on save.
+    Generation {
+        to: 50,
+        cost: Cost::Migrated,
+        round: 1349,
+        what: "a changelog entry is keyed by a content id and ordered by its seq",
+        migrate: Some(crate::ledger_seq::migrate_seq_from_legacy_keys),
+        probe: Probe::NotBreaking,
+    },
 ];
 
 /// The store schema generation the current binary writes and validates against
@@ -1160,7 +1177,7 @@ mod tests {
         // and this says which number the ladder currently reaches, so a reader
         // comparing it with a store's `schema_version` is comparing two things
         // that were derived the same way.
-        assert_eq!(CURRENT_SCHEMA_VERSION, 49);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 50);
     }
 
     #[test]
@@ -1175,14 +1192,14 @@ mod tests {
         let crossing = crossed_by(44);
         assert_eq!(
             crossing.iter().map(|g| g.to).collect::<Vec<_>>(),
-            vec![45, 46, 47, 48, 49]
+            vec![45, 46, 47, 48, 49, 50]
         );
         assert!(crossed_by(1).len() == GENERATIONS.len());
     }
 
-    /// THE ANSWER R1247 COULD NOT GIVE. A store at generation 23 is 26
+    /// THE ANSWER R1247 COULD NOT GIVE. A store at generation 23 is 27
     /// generations behind, and that number is an upper bound: what it actually
-    /// costs is four rungs out of twenty-six, and this is where a reader
+    /// costs is four rungs out of twenty-seven, and this is where a reader
     /// learns which — and, since R1255, which of the two ways each one bites.
     ///
     /// BOTH NUMBERS MOVE WITH THE LADDER, and this sentence is a count stated
@@ -1192,7 +1209,7 @@ mod tests {
     #[test]
     fn the_note_names_what_costs_something_and_counts_the_rest() {
         let note = crossing_note(23);
-        assert!(note.contains("crossing 26 generation(s)"), "{note}");
+        assert!(note.contains("crossing 27 generation(s)"), "{note}");
         // v29, v32 and v33 refuse to open; v24 OPENS and refuses the write,
         // which is the distinction a probe found rather than a paragraph.
         assert!(note.contains("3 that may refuse to open"), "{note}");
@@ -1212,7 +1229,7 @@ mod tests {
         );
         // And the migrated ones are counted rather than named: they cost a
         // person nothing, which is the whole distinction.
-        assert!(note.contains("5 migrated on load"), "{note}");
+        assert!(note.contains("6 migrated on load"), "{note}");
     }
 
     /// A store body at `version`, written where `load` will find it.

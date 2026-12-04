@@ -30,10 +30,12 @@ fn write_workspace(dir: &std::path::Path, commit_ledger_severity: Option<&str>) 
     fs::write(dir.join("docs/STUB.md"), "# Stub\n\n## 1. Top\n\nbody.\n").unwrap();
 }
 
-/// Append one changelog entry so the workspace has a non-empty, in-sync
-/// ledger + GENERATED.md (otherwise validate-workspace would still pass,
-/// but this lets the test assert the ledger round set explicitly).
-fn seed_ledger_entry(dir: &std::path::Path, entry_id: &str) {
+/// Append one changelog entry and sequence it, so the workspace's ledger holds
+/// exactly one round — round 1, the first an empty store stamps (otherwise
+/// validate-workspace would still pass, but this lets the test assert the
+/// ledger round set explicitly). An appended entry is pending and files no
+/// round until it is sequenced, so the sequencing is what puts round 1 in it.
+fn seed_ledger_entry(dir: &std::path::Path) {
     let changes = dir.join("changes.txt");
     fs::write(&changes, "x\n").unwrap();
     let verify = dir.join("verify.txt");
@@ -43,8 +45,6 @@ fn seed_ledger_entry(dir: &std::path::Path, entry_id: &str) {
     let out = Command::new(cli_binary())
         .args([
             "append-changelog-entry",
-            "--entry-id",
-            entry_id,
             "--decision-file",
             decision.to_str().unwrap(),
             "--changes-file",
@@ -58,6 +58,18 @@ fn seed_ledger_entry(dir: &std::path::Path, entry_id: &str) {
     assert!(
         out.status.success(),
         "seed append failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = Command::new(cli_binary())
+        .arg("sequence-changelog-entries")
+        .current_dir(dir)
+        .output()
+        .expect("run sequence-changelog-entries");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.lines().any(|l| l.ends_with(" -> Round 1")),
+        "seed sequencing did not file the entry under round 1: {}{}",
+        stdout,
         String::from_utf8_lossy(&out.stderr)
     );
 }
@@ -93,12 +105,12 @@ fn validate(dir: &std::path::Path) -> std::process::Output {
 
 #[test]
 fn gate_rejects_missing_round_by_default() {
-    // A workspace whose only ledger entry is Round 999, but whose history
+    // A workspace whose only ledger entry is filed under round 1, but whose history
     // carries a commit citing (R9999): default severity = reject => bail.
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path();
     write_workspace(ws, None);
-    seed_ledger_entry(ws, "Round 999");
+    seed_ledger_entry(ws);
     git_init(ws);
     git(ws, &["add", "-A"]);
     git(ws, &["commit", "-q", "-m", "seed workspace (R9999)"]);
@@ -137,7 +149,7 @@ fn gate_hint_names_the_upstream_remedy_not_only_backfill() {
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path();
     write_workspace(ws, None);
-    seed_ledger_entry(ws, "Round 999");
+    seed_ledger_entry(ws);
     git_init(ws);
     git(ws, &["add", "-A"]);
     git(ws, &["commit", "-q", "-m", "seed workspace (R9999)"]);
@@ -188,7 +200,7 @@ fn gate_warn_severity_opts_out() {
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path();
     write_workspace(ws, Some("warn"));
-    seed_ledger_entry(ws, "Round 999");
+    seed_ledger_entry(ws);
     git_init(ws);
     git(ws, &["add", "-A"]);
     git(ws, &["commit", "-q", "-m", "seed workspace (R9999)"]);

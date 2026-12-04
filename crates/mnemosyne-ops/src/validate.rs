@@ -90,9 +90,9 @@ pub struct ValidateWorkspaceReport {
     /// on every run, because an empty `census_stale` is the same clean a
     /// workspace gets when the check never ran.
     pub census_reach: CensusReach,
-    /// Round 983 — whether this workspace's entry ids are required to carry the
-    /// number that dates every count in an entry's prose.
-    pub entry_id_dating: EntryIdDating,
+    /// Round 983 — what dates every count in an entry's prose: since Round 1349
+    /// the round the entry is filed under (its seq, or a legacy label's number).
+    pub ledger_dating: LedgerDating,
     /// Round 1316 — entries this commit is ADDING whose verification bullets
     /// claim a run that the entry does not file. Empty on any tree where the
     /// answer cannot be known (see [`verification_records`]).
@@ -504,21 +504,26 @@ pub fn validate_loaded_workspace(
             publishable_unmatched.len()
         ));
     }
-    // Round 983 — whether an entry id is even required to date the counts in
-    // its own prose. Resolved through the same shared path the append gate
-    // uses, and counted with production's own resolver, so this cannot say one
-    // thing while the gate does another.
-    let entry_id_dating = if crate::workspace_entry_id_prefix(workspace_root)?.is_empty() {
-        EntryIdDating::NotDemanded
-    } else {
-        EntryIdDating::Demanded {
-            dated: atomic_store
-                .changelog_entries
-                .keys()
-                .filter(|id| mnemosyne_atomic::project::parse_round_number(id).is_some())
-                .count(),
-            total: atomic_store.changelog_entries.len(),
-        }
+    // Round 983 — what dates the counts in an entry's prose. Since Round 1349 an
+    // entry is dated by the round it is filed under — its seq, which only the
+    // sequencer writes, or a legacy label's own number — and an entry is pending
+    // (undated) from its append until its landing. Read through the one
+    // classifier (`ledger_seq::ledger_sequence_report`), so this cannot say one
+    // thing while the sequencer does another; a seq two entries hold, a seq of 0
+    // or a key naming another round than its seq is a failure.
+    let sequence = mnemosyne_atomic::ledger_sequence_report(atomic_store);
+    let seq_violations = sequence.violations();
+    if !seq_violations.is_empty() {
+        failure_reasons.push(format!(
+            "ledger sequence (Round 1349): {}",
+            seq_violations.join("; ")
+        ));
+    }
+    let ledger_dating = LedgerDating {
+        sequenced: sequence.sequenced,
+        labelled: sequence.labelled,
+        pending: sequence.pending,
+        total: sequence.total,
     };
 
     // Round 979 — a census an UNCOMMITTED entry records must be what the
@@ -553,7 +558,7 @@ pub fn validate_loaded_workspace(
     Ok(ValidateWorkspaceReport {
         census_stale,
         census_reach,
-        entry_id_dating,
+        ledger_dating,
         verification_unrecorded,
         verification_record_reach,
         inventory_axis_reach,
@@ -747,33 +752,28 @@ impl InventoryAxisReach {
     }
 }
 
-/// WHETHER THE LEDGER'S COUNTS ARE DATED AT ALL (Round 983).
+/// WHAT DATES THE LEDGER'S COUNTS (Round 983; Round 1349).
 ///
 /// The ledger needs no ban on undated counts, and the reason is structural: an
-/// entry is filed under its own round, so a count inside it is pinned to the
-/// moment it was taken. That property is worth exactly what the entry id
-/// guarantees — and it is guaranteed only where a workspace configures
-/// `schema.entry_id_prefix`, because the Round 976 gate demands a number only
-/// after a prefix it was given. A consumer with `entry_id_prefix = ""` has the
-/// gate stand down and gets no dating at all.
-///
-/// Round 976 stated that in its own carry and ended with "nothing here tells
-/// them so". Nothing did. This is the same defect Round 980 closed one axis
-/// over, found by a program rather than by re-reading: every state is named in
-/// the output, so a workspace that has the protection and one that never could
-/// no longer print the same clean.
+/// entry is filed under a round, so a count inside it is pinned to the moment it
+/// was taken. Round 983 reported whether the entry id was required to carry
+/// that number. Since Round 1349 the number is not in a new entry's id at all:
+/// it is the entry's seq, stamped by the sequencer when the entry lands and
+/// never rewritten, so the dating no longer depends on a configured prefix. What
+/// this reports is how many entries the ledger has dated, and by what — and the
+/// PENDING ones by name, because an entry the sequencer has not stamped yet is
+/// dated by nothing until it lands. Pending is not a failure: on a tree that has
+/// not landed, it is every entry the tree added.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum EntryIdDating {
-    /// No `schema.entry_id_prefix`, so the Round 976 gate stands down: nothing
-    /// demands a number in an entry id, and every count in this ledger's prose
-    /// is therefore undated.
-    NotDemanded,
-    /// The gate is in force. `dated` counts entries whose id yields a round
-    /// number through the projection's own resolver; anything short of `total`
-    /// is frozen history from before the gate.
-    Demanded { dated: usize, total: usize },
+pub struct LedgerDating {
+    /// Dated by a seq (stamped, or migrated from a `Round N` key).
+    pub sequenced: usize,
+    /// Legacy sub-round labels, dated by the number their own key opens with.
+    pub labelled: usize,
+    /// Not yet sequenced: their content ids.
+    pub pending: Vec<String>,
+    pub total: usize,
 }
 
 /// THE CENSUS AN ENTRY IS ABOUT TO FREEZE MUST BE THE ONE THE TREE HOLDS NOW.
@@ -1527,19 +1527,18 @@ impl ValidateWorkspaceReport {
         }
         let _ = writeln!(
             out,
-            "ledger dating: {} (Round 983; a count inside an entry is pinned by \
-             the round it is filed under, and only a configured \
-             schema.entry_id_prefix demands that number)",
-            match &self.entry_id_dating {
-                EntryIdDating::NotDemanded =>
-                    "OFF — this workspace configures no schema.entry_id_prefix, so no \
-                     entry id has to carry a round number and every count in the \
-                     ledger's prose is undated"
-                        .to_string(),
-                EntryIdDating::Demanded { dated, total } =>
-                    format!("{dated} of {total} entry(ies) are dated by their own key"),
-            }
+            "ledger dating: {} of {} entry(ies) dated — {} by seq, {} by a legacy \
+             label; {} pending a sequencer (Round 983; Round 1349: a count inside an \
+             entry is pinned by the round it is filed under)",
+            self.ledger_dating.sequenced + self.ledger_dating.labelled,
+            self.ledger_dating.total,
+            self.ledger_dating.sequenced,
+            self.ledger_dating.labelled,
+            self.ledger_dating.pending.len(),
         );
+        for id in &self.ledger_dating.pending {
+            let _ = writeln!(out, "  pending {}", id);
+        }
         let _ = writeln!(
             out,
             "verification records: {} (Round 1316; an entry that claims a run in \
@@ -1704,22 +1703,17 @@ mod tests {
         );
     }
 
-    /// A workspace that HAS the dating guarantee and one that never could must
-    /// not print the same clean (Round 983).
-    ///
-    /// The counts are read from a fixture whose store deliberately holds one
-    /// entry the gate would reject today — frozen history from before it — so
-    /// `dated` is not the same number as `total` and a rendering that printed
-    /// the entry count twice would pass.
+    /// The ledger's dating is read from the one classifier, names every pending
+    /// entry, and a seq two entries hold fails the workspace (Round 1349).
     #[test]
-    fn ledger_dating_is_reported_in_both_states() {
-        fn workspace(prefix: &str) -> tempfile::TempDir {
+    fn ledger_dating_counts_each_position_and_a_duplicate_seq_fails() {
+        fn workspace(entries: serde_json::Value) -> tempfile::TempDir {
             let tmp = tempfile::TempDir::new().expect("tempdir");
             let ws = tmp.path();
             fs::create_dir_all(ws.join("docs/.atomic")).expect("atomic dir");
             fs::write(
                 ws.join("mnemosyne.toml"),
-                format!("[workspace]\n[schema]\nentry_id_prefix = \"{prefix}\"\n"),
+                "[workspace]\n[schema]\nentry_id_prefix = \"Round \"\n",
             )
             .expect("config");
             fs::write(
@@ -1727,10 +1721,7 @@ mod tests {
                 serde_json::json!({
                     "schema_version": mnemosyne_atomic::CURRENT_SCHEMA_VERSION,
                     "sections": {},
-                    "changelog_entries": {
-                        "Round 900": {"decision_summary": "dated"},
-                        "Round misc": {"decision_summary": "frozen history, undated"},
-                    },
+                    "changelog_entries": entries,
                 })
                 .to_string(),
             )
@@ -1738,39 +1729,47 @@ mod tests {
             tmp
         }
 
-        let demanded = workspace("Round ");
-        let report = validate_workspace(demanded.path()).expect("validate");
+        let sound = workspace(serde_json::json!({
+            "Round 900": {"seq": 900, "decision_summary": "migrated"},
+            "Round 900a": {"decision_summary": "a legacy label"},
+            "E-00000000000000aa": {"seq": 901, "decision_summary": "stamped"},
+            "E-00000000000000bb": {"decision_summary": "pending"},
+        }));
+        let report = validate_workspace(sound.path()).expect("validate");
         assert_eq!(
-            report.entry_id_dating,
-            EntryIdDating::Demanded { dated: 1, total: 2 },
-            "the count must come from the projection's resolver, not from the \
-             entry count: an id with no number is not dated"
-        );
-        let demanded_line = report
-            .render_plain()
-            .lines()
-            .find(|l| l.starts_with("ledger dating:"))
-            .expect("the report says nothing about dating")
-            .to_string();
-
-        let off = workspace("");
-        let report = validate_workspace(off.path()).expect("validate");
-        assert_eq!(report.entry_id_dating, EntryIdDating::NotDemanded);
-        let off_line = report
-            .render_plain()
-            .lines()
-            .find(|l| l.starts_with("ledger dating:"))
-            .expect("the report says nothing about dating")
-            .to_string();
-
-        assert_ne!(
-            demanded_line, off_line,
-            "a workspace with the dating guarantee and one that never could say \
-             the same thing, which is the silence Round 976 left"
+            report.ledger_dating,
+            LedgerDating {
+                sequenced: 2,
+                labelled: 1,
+                pending: vec!["E-00000000000000bb".to_string()],
+                total: 4,
+            }
         );
         assert!(
-            off_line.contains("OFF"),
-            "the off state does not name itself: {off_line}"
+            !report
+                .failure_reasons
+                .iter()
+                .any(|r| r.contains("ledger sequence")),
+            "a pending entry is not a failure: {:?}",
+            report.failure_reasons
+        );
+        let plain = report.render_plain();
+        assert!(plain.contains("3 of 4 entry(ies) dated"), "{plain}");
+        assert!(plain.contains("  pending E-00000000000000bb"), "{plain}");
+
+        let doubled = workspace(serde_json::json!({
+            "Round 900": {"seq": 900, "decision_summary": "migrated"},
+            "E-00000000000000aa": {"seq": 900, "decision_summary": "stamped over it"},
+        }));
+        let report = validate_workspace(doubled.path()).expect("validate");
+        assert!(report.failed, "{:?}", report.failure_reasons);
+        assert!(
+            report
+                .failure_reasons
+                .iter()
+                .any(|r| r.contains("seq 900 is held by 2 entries")),
+            "{:?}",
+            report.failure_reasons
         );
     }
 

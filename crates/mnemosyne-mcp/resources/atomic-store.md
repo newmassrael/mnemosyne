@@ -33,6 +33,7 @@ exist, and rebuilt it outside the store.
   },
   "changelog_entries": {
     "<entry_id>": {
+      "seq": 1349,
       "decision_summary": "...",
       "changes_bullets": [...],
       "verification_bullets": [...],
@@ -42,6 +43,14 @@ exist, and rebuilt it outside the store.
   }
 }
 ```
+
+A changelog entry's key and its round are two facts (Round 1349). The key is
+a content id the append primitive derives from the body (`E-<16 hex>`), so it
+is known when the entry is written and two branches never collide on it. The
+round is `seq`, stamped once by the sequencer (`sequence-changelog-entries`)
+when the entry lands; `Round <seq>` cites it. Entries filed before Round 1349
+keep their `Round N` keys with `seq = N`; a sub-round label (`Round 311aa`)
+keeps no seq and is cited by its own key.
 
 ## Why this shape (the CHANGELOG's genre = audit trail)
 

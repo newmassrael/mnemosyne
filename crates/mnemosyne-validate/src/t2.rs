@@ -164,6 +164,18 @@ fn check_atomic_entry(
     curr: &AtomicChangelogEntry,
     errors: &mut Vec<T2ValidationError>,
 ) {
+    // Round 1349 — the seq is not part of the body, but it is frozen the same
+    // way once written: the sequencer sets it once, from none, and a later
+    // snapshot that drops or changes it re-files the entry under another round.
+    if let Some(prev_seq) = prev.seq {
+        if curr.seq != Some(prev_seq) {
+            errors.push(T2ValidationError::AtomicChangelogFrozen {
+                entry_id: entry_id.to_string(),
+                field: "seq",
+                missing_in_curr: vec![prev_seq.to_string()],
+            });
+        }
+    }
     if let Some(prev_summary) = prev.decision_summary.as_ref().filter(|s| !s.is_empty()) {
         let curr_summary = curr.decision_summary.as_deref().unwrap_or("");
         if prev_summary.as_str() != curr_summary {
@@ -347,6 +359,41 @@ mod tests {
         let mut store = AtomicStore::default();
         store.changelog_entries.insert(id.to_string(), e);
         store
+    }
+
+    #[test]
+    fn a_seq_is_set_once_and_never_changed() {
+        let pending = AtomicChangelogEntry::default();
+        let stamped = AtomicChangelogEntry {
+            seq: Some(7),
+            ..Default::default()
+        };
+        let restamped = AtomicChangelogEntry {
+            seq: Some(8),
+            ..Default::default()
+        };
+        let id = "E-0000000000000007";
+        assert!(
+            frozen_ledger_atomic(
+                &atomic_store_with_entry(id, pending),
+                &atomic_store_with_entry(id, stamped.clone())
+            )
+            .is_empty(),
+            "stamping a pending entry is the one write a seq gets"
+        );
+        for later in [restamped, AtomicChangelogEntry::default()] {
+            let errors = frozen_ledger_atomic(
+                &atomic_store_with_entry(id, stamped.clone()),
+                &atomic_store_with_entry(id, later),
+            );
+            assert!(
+                matches!(
+                    errors.as_slice(),
+                    [T2ValidationError::AtomicChangelogFrozen { field: "seq", .. }]
+                ),
+                "{errors:?}"
+            );
+        }
     }
 
     #[test]

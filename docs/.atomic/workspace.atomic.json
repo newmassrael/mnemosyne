@@ -12848,6 +12848,49 @@
         }
       ]
     },
+    "Round 1349": {
+      "decision_summary": "A changelog entry's identity and its round are now two facts. append-changelog-entry keys a new entry by a content id it derives (E- plus the first 16 hex of the sha256 of the audit half: decision, changes, verification, impact, carry, population census, verification runs) and takes no id from the caller; the entry is pending until sequence-changelog-entries stamps its seq, the round, once. \"Round N\" citations, ledger dating, segment sealing, list order and the commit-ledger gate read the seq. Schema v49 -> v50 migrates every \"Round N\" and \"Round N <title>\" key to seq N with the body untouched; a sub-round label keeps no seq and is cited by its own key; a number two keys claim goes to neither. The seq is metadata written once at landing: the stamp takes no number and never restamps, T2 refuses a seq that changes or disappears, and validate-workspace fails a duplicate seq, a seq of 0, or a Round N key whose seq is not N. This lets a landing queue append at author time and stamp the order as an O(landed) step of its merge, with no derived per-item filing. Number-at-read from git history was rejected: the store describes itself without git.",
+      "changes_bullets": [
+        "atomic: new ledger_seq module (content id, positions, order, v50 migration, sequencer, report); seq on AtomicChangelogEntry and on disk; ChangelogEntryDraft and append lose the caller id; R424 and R976 id gates retired; schema v50 row",
+        "atomic: a pending entry is never sealed; segments order by seq or label round; the projection files an entry at its seq",
+        "cli: --entry-id retired with a message; new verb sequence-changelog-entries [--entry id]... [--json]; drift gate reads filed rounds",
+        "ops and validate: one Round N resolver over seq, labels and exact keys; ledger dating by seq with pending listed; seq violations fail the workspace; T2 freezes the seq",
+        "core, query, mcp: snapshot carries each key's seq; list order and views read the seq; MCP append takes no entry_id",
+        "tests: ledger_seq unit tests (pinned content id, migration, sequencer, order, report), resolver, T2 and sealing tests; CLI smoke and MCP sweeps moved to derived ids; new sequence_changelog_entries_smoke declared in tests/all.rs; six rejection checks narrowed to the id: form",
+        "docs: workflow, atomic-store, schema-guide, SCHEMA_GUIDE, GETTING_STARTED, RECOVERY_PATTERNS, README, CLAUDE.md"
+      ],
+      "verification_bullets": [
+        "cargo check -p <crate> --tests through bx on the tree rebased onto Round 1348: mnemosyne-atomic, -core, -validate, -query, -ops, -cli, -mcp, -style, each rc=0",
+        "scripts/verify.sh root, cargo test --workspace --locked --no-fail-fast (log 20261204T114650Z-ledger-seq-root): 84 test binaries, 2252 passed, 1 failed, 2 ignored; the one failure was consolidated_test_isolation naming sequence_changelog_entries_smoke as a file no binary ran",
+        "that file was then declared in tests/all.rs; scripts/verify.sh cargo test -p mnemosyne-cli --test all --locked --no-fail-fast (log 20261204T121424Z-ledger-seq-cli): 453 passed, 0 failed, its three sequencer tests included",
+        "scripts/verify.sh bash scripts/check-side-workspaces.sh (log 20261204T123648Z-ledger-seq-side): exit 0",
+        "not run in this round: clippy beyond the side workspaces' own, and the migration evidence on real stores named in the carry"
+      ],
+      "impact_refs": [
+        "atomic-store-mutate-api"
+      ],
+      "carry_forward_bullets": [
+        "Migration evidence on the real stores (old vs new bodies byte-identical, every Round N resolving to the same entry) is a script outside the repository and has not been run yet.",
+        "Consumers that append with --entry-id (watching-zenoh land.sh, append-round.sh, file-round.sh) must move to append-then-sequence when they bump their pin to schema 50."
+      ],
+      "verification_runs": [
+        {
+          "command": "cargo test --workspace --locked --no-fail-fast",
+          "exit_code": 101,
+          "log": "20261204T114650Z-ledger-seq-root-2293744.log"
+        },
+        {
+          "command": "cargo test -p mnemosyne-cli --test all --locked --no-fail-fast",
+          "exit_code": 0,
+          "log": "20261204T121424Z-ledger-seq-cli-3961692.log"
+        },
+        {
+          "command": "bash scripts/check-side-workspaces.sh",
+          "exit_code": 0,
+          "log": "20261204T123648Z-ledger-seq-side-807228.log"
+        }
+      ]
+    },
     "Round 252": {
       "decision_summary": "Parser CommonMark conformance — recognize indented fenced code blocks (§98) and require whitespace after ATX hash sequence (§62)",
       "changes_bullets": [

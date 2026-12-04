@@ -1266,12 +1266,25 @@ static COMMANDS: &[Command] = &[
         aliases: &[],
         group: Some(&GROUP_ATOMIC_MUTATE),
         blank_before: false,
-        usage: &["append-changelog-entry --entry-id \"Round N\" --decision-file <path> --changes-file <path> --verification-file <path> --impact §A,§B --carry-file <path> [--record-census] [--record-verification <record>]... [--sidecar <path>] [--json]"],
+        usage: &["append-changelog-entry --decision-file <path> --changes-file <path> --verification-file <path> --impact §A,§B --carry-file <path> [--record-census] [--record-verification <record>]... [--sidecar <path>] [--json]"],
         notes: &[
+            "   The entry is keyed by a content id derived from its body and printed as the receipt's target (Round 1349); it is PENDING until sequence-changelog-entries stamps its round. Before that it is cited by that id",
             "   --record-census files what the workspace's [census] report says now, so a later round inherits data rather than this entry's sentences (Round 979)",
             "   --record-verification files a verification wrapper's own record — the command it ran and the status it sealed — so this entry's claim about its suite is not a sentence (Round 1316). Repeatable; takes a path, never a status",
         ],
         run: |c| atomic_cli::cmd_append_changelog_entry(&c.anchor()?, c.rest()),
+    },
+    Command {
+        name: "sequence-changelog-entries",
+        aliases: &[],
+        group: Some(&GROUP_ATOMIC_MUTATE),
+        blank_before: false,
+        usage: &["sequence-changelog-entries [--entry <entry-id>]... [--sidecar <path>] [--json]"],
+        notes: &[
+            "   THE SEQUENCER'S STEP (Round 1349): stamps each pending entry's seq — the round `Round <seq>` cites — from the ledger's high water up. With no --entry it stamps every pending entry in key order; named entries are stamped in the order given",
+            "   Idempotent: a named entry already sequenced is reported and left as it is, and a run that finds nothing pending writes nothing. No seq is ever rewritten, none can be chosen, and a legacy sub-round label is refused. Runs no validation; writes the main file, and a new segment file when a stamped entry makes a sealed ledger due for one",
+        ],
+        run: |c| atomic_cli::cmd_sequence_changelog_entries(&c.anchor()?, c.rest()),
     },
     Command {
         name: "set-changelog-publishable-decision-summary",
@@ -2185,8 +2198,8 @@ fn print_section_prose_fact_assertion_surface(
 ///
 /// Walks the last `MAX_COMMIT_SCAN` git commit subjects, extracts round
 /// labels via the project commit convention `(R<N>)` / `(Round <N>)`, and
-/// diffs against round_numbers parsed from atomic ledger entry-id keys
-/// (`Round NNN — ...`).
+/// diffs against the rounds the ledger's entries are filed under (their seq,
+/// or a legacy label's number; Round 1349).
 ///
 /// `missing` (cited in commit but absent from ledger) is the audit-trail
 /// hole catch — R291 was the trigger (commit `76581f6` landed without an
@@ -2256,9 +2269,10 @@ fn print_commit_ledger_drift_surface(
             // guesses which class a number belongs to.
             println!(
                 "  hint: if R{n} is THIS workspace's round, backfill it — `mnemosyne-cli \
-  append-changelog-entry --entry-id \"Round {n} — ...\" --decision-file <path> \
-  --changes-file <path> --verification-file <path> --impact §A,§B --carry-file <path>` \
-  (Round 293 backfill flow).",
+  append-changelog-entry --decision-file <path> --changes-file <path> \
+  --verification-file <path> --impact §A,§B --carry-file <path>`, then \
+  `mnemosyne-cli sequence-changelog-entries --entry <the id it printed>` \
+  (Round 293 backfill flow; Round 1349 sequences it).",
                 n = report
                     .missing
                     .first()
@@ -2322,12 +2336,15 @@ fn collect_recent_commit_round_labels(root: &std::path::Path, max_commits: usize
 }
 
 fn collect_ledger_round_numbers(atomic: &mnemosyne_atomic::AtomicStore) -> BTreeSet<u32> {
-    // Single round-parse home: mnemosyne_query::round_number (shared with
-    // list_changelog) so the ledger scan and the timeline ordering agree.
+    // Round 1349 — the one home for "which round is this entry filed under"
+    // (`ledger_seq::filed_round`), shared with the timeline ordering and the
+    // projection. A pending entry is filed under no round yet, so a commit
+    // subject that cites one before its sequencer ran reads as missing.
     atomic
         .changelog_entries
-        .keys()
-        .filter_map(|k| mnemosyne_query::round_number(k))
+        .iter()
+        .filter_map(|(id, e)| mnemosyne_atomic::filed_round(id, e))
+        .filter_map(|n| u32::try_from(n).ok())
         .collect()
 }
 

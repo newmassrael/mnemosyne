@@ -4863,9 +4863,9 @@ fn sentence_carrying(text: &str, fragment: &str) -> String {
 ///
 /// The COUNT half needs no ban at all, and that is structural rather than a
 /// concession: an entry is filed under its own round, so every count in it is
-/// dated by the id. Round 970's rule was "date it or drop it"; the ledger dates
-/// it by construction, and what that leaves to enforce is the pin —
-/// `r976_prefix_without_a_round_number_is_rejected` in `mnemosyne-atomic`.
+/// dated by the round it is filed under. Round 970's rule was "date it or drop
+/// it"; the ledger dates it by construction, and what that leaves to enforce is
+/// the stamp — `every_ledger_entry_is_dated_by_the_round_it_is_filed_under`.
 #[test]
 fn no_reading_of_ledger_prose_separates_a_census_from_a_distributive_each() {
     let prose = ledger_prose();
@@ -5668,40 +5668,37 @@ fn no_library_crate_resolves_a_path_from_the_working_directory() {
     );
 }
 
-/// EVERY COUNT THE LEDGER STATES IS DATED BY THE ENTRY'S OWN KEY.
+/// EVERY COUNT THE LEDGER STATES IS DATED BY THE ROUND ITS ENTRY IS FILED UNDER.
 ///
 /// This is the fact that lets the count half of Round 970's "date it or drop
-/// it" be dropped for the ledger instead of enforced: a count inside `Round 934`
-/// is pinned to Round 934 by where it is filed, so it is history and never a
-/// standing claim. The property is only worth what the id guarantees, which is
-/// why `append_changelog_entry` now demands the number and not just the prefix.
+/// it" be dropped for the ledger instead of enforced: a count inside an entry is
+/// pinned to the round the entry is filed under, so it is history and never a
+/// standing claim. Since Round 1349 that round is the entry's seq (or a legacy
+/// label's own number), stamped by the sequencer when the entry lands; this
+/// repository has no queue, so its committer sequences an entry before the
+/// commit that adds it, and a committed ledger here holds no pending entry.
 ///
-/// The resolver is production's — `project::parse_round_number`, what the
-/// changelog projection keys on — so this cannot drift from the answer the rest
-/// of the store gives.
+/// The classifier is production's — `ledger_seq::ledger_sequence_report`, what
+/// validate-workspace and the sequencer read — so this cannot drift from the
+/// answer the rest of the store gives.
 #[test]
-fn every_ledger_entry_is_dated_by_its_own_key() {
-    let raw = std::fs::read_to_string(repo_root().join("docs/.atomic/workspace.atomic.json"))
-        .expect("read the atomic store");
-    let store: serde_json::Value = serde_json::from_str(&raw).expect("parse the atomic store");
-    let entries = store
-        .get("changelog_entries")
-        .and_then(|v| v.as_object())
-        .expect("changelog_entries");
-    let undated: Vec<&String> = entries
-        .keys()
-        .filter(|id| mnemosyne_atomic::project::parse_round_number(id).is_none())
-        .collect();
+fn every_ledger_entry_is_dated_by_the_round_it_is_filed_under() {
+    let store = mnemosyne_atomic::AtomicStore::load(
+        &repo_root().join("docs/.atomic/workspace.atomic.json"),
+    )
+    .expect("load the atomic store");
+    let report = mnemosyne_atomic::ledger_sequence_report(&store);
     assert!(
-        undated.is_empty(),
-        "{} of {} ledger entries carry no round number in their key, so every \
-         count in their prose is undated and unrepairable: {:?}",
-        undated.len(),
-        entries.len(),
-        undated
+        report.pending.is_empty(),
+        "{} of {} ledger entries were committed without a sequencer stamping their \
+         round, so every count in their prose is undated: {:?}",
+        report.pending.len(),
+        report.total,
+        report.pending
     );
+    assert!(report.violations().is_empty(), "{:?}", report.violations());
     assert!(
-        entries.len() > 1,
-        "a ledger with one entry cannot demonstrate that the id is what dates it"
+        report.total > 1,
+        "a ledger with one entry cannot demonstrate that the round is what dates it"
     );
 }

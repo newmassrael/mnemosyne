@@ -4569,7 +4569,6 @@ fn finalize_mutate(
 }
 
 pub fn cmd_append_changelog_entry(workspace_root: &Path, args: &[String]) -> Result<(), CliError> {
-    let mut entry_id: Option<String> = None;
     let mut decision_file: Option<String> = None;
     let mut changes_file: Option<String> = None;
     let mut verification_file: Option<String> = None;
@@ -4582,12 +4581,14 @@ pub fn cmd_append_changelog_entry(workspace_root: &Path, args: &[String]) -> Res
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            // Round 1349 — the id is derived from the body, never supplied.
             "--entry-id" => {
-                entry_id = Some(
-                    iter.next()
-                        .ok_or_else(|| anyhow!("--entry-id missing"))?
-                        .clone(),
+                return Err(anyhow!(
+                    "--entry-id was retired in Round 1349: the entry is keyed by a content id \
+                     derived from its body (printed on append), and its round is stamped by \
+                     `sequence-changelog-entries` when it lands"
                 )
+                .into())
             }
             "--decision-file" => {
                 decision_file = Some(
@@ -4654,7 +4655,6 @@ pub fn cmd_append_changelog_entry(workspace_root: &Path, args: &[String]) -> Res
             other => return Err(anyhow!("unknown flag `{}`", other).into()),
         }
     }
-    let entry_id = entry_id.ok_or_else(|| anyhow!("--entry-id arg required"))?;
     let decision_summary = decision_file.as_deref().map(parse_prose_file).transpose()?;
     let changes = changes_file
         .as_deref()
@@ -4681,10 +4681,6 @@ pub fn cmd_append_changelog_entry(workspace_root: &Path, args: &[String]) -> Res
         })
         .unwrap_or_default();
     let sidecar_path = resolve_sidecar(workspace_root, cli_path(sidecar.as_deref())?.as_ref())?;
-    // Round 424 — append conformance gate policy, resolved through the
-    // single shared path (CLI + MCP parity).
-    let entry_id_prefix =
-        mnemosyne_ops::workspace_entry_id_prefix(workspace_root).map_err(|e| anyhow!("{}", e))?;
     // Round 979 — resolved through the one shared path, so this wire and the
     // MCP wire cannot record different populations from the same tree.
     let population_census = if record_census {
@@ -4708,7 +4704,6 @@ pub fn cmd_append_changelog_entry(workspace_root: &Path, args: &[String]) -> Res
             &mut store,
             &sidecar_path,
             ChangelogEntryDraft {
-                entry_id: &entry_id,
                 decision_summary: decision_summary.as_deref(),
                 changes_bullets: &changes,
                 verification_bullets: &verification,
@@ -4720,10 +4715,73 @@ pub fn cmd_append_changelog_entry(workspace_root: &Path, args: &[String]) -> Res
                 population_census: &population_census,
                 verification_runs: &verification_runs,
             },
-            &entry_id_prefix,
         ),
         json,
     )
+}
+
+/// Round 1349 — the sequencer's verb: stamp `seq` on pending changelog entries.
+/// The contract is [`mnemosyne_atomic::sequence_changelog_entries`]'s; this wire
+/// parses the flags and prints one `<entry-id> -> Round <seq>` line per entry
+/// (`already` for one that was sequenced before), or the receipt as JSON.
+pub fn cmd_sequence_changelog_entries(
+    workspace_root: &Path,
+    args: &[String],
+) -> Result<(), CliError> {
+    let mut named: Vec<String> = Vec::new();
+    let mut sidecar: Option<String> = None;
+    let mut json = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--entry" => named.push(
+                iter.next()
+                    .ok_or_else(|| anyhow!("--entry missing"))?
+                    .clone(),
+            ),
+            "--sidecar" => {
+                sidecar = Some(
+                    iter.next()
+                        .ok_or_else(|| anyhow!("--sidecar missing"))?
+                        .clone(),
+                )
+            }
+            "--json" => json = true,
+            other => return Err(anyhow!("unknown flag `{}`", other).into()),
+        }
+    }
+    let sidecar_path = resolve_sidecar(workspace_root, cli_path(sidecar.as_deref())?.as_ref())?;
+    let prefix =
+        mnemosyne_ops::workspace_entry_id_prefix(workspace_root).map_err(|e| anyhow!("{}", e))?;
+    let mut store = AtomicStore::load(&sidecar_path).map_err(|e| anyhow!("{}", e))?;
+    let receipt =
+        match mnemosyne_atomic::sequence_changelog_entries(&mut store, &sidecar_path, &named) {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                print_error(&error, json);
+                return Err(CliError::AlreadyReported);
+            }
+        };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&receipt).map_err(|e| anyhow!("{}", e))?
+        );
+        return Ok(());
+    }
+    for e in &receipt.stamped {
+        println!("{} -> {}{}", e.entry_id, prefix, e.seq);
+    }
+    for e in &receipt.already {
+        println!(
+            "{} -> {}{} (already sequenced; unchanged)",
+            e.entry_id, prefix, e.seq
+        );
+    }
+    if receipt.stamped.is_empty() {
+        println!("sequence-changelog-entries: nothing pending; store not written");
+    }
+    Ok(())
 }
 
 // ============================================================================

@@ -82,7 +82,9 @@ fn store_workspace() -> TempDir {
 }
 
 /// Append one entry whose decision comes from `prose`, and give back the
-/// `decision_summary` the store actually holds.
+/// `decision_summary` the store actually holds. The store starts empty, so the
+/// entry this append wrote is its only one; reading that rather than the id on
+/// the receipt keeps a refused append (which prints no receipt) readable too.
 fn append_with_decision_file(dir: &Path, prose: &str) -> (std::process::Output, Option<String>) {
     fs::write(dir.join("decision.txt"), prose).unwrap();
     fs::write(dir.join("changes.txt"), "- x\n").unwrap();
@@ -91,8 +93,6 @@ fn append_with_decision_file(dir: &Path, prose: &str) -> (std::process::Output, 
         dir,
         &[
             "append-changelog-entry",
-            "--entry-id",
-            "Round 999",
             "--decision-file",
             "decision.txt",
             "--changes-file",
@@ -106,7 +106,9 @@ fn append_with_decision_file(dir: &Path, prose: &str) -> (std::process::Output, 
         serde_json::from_str::<serde_json::Value>(&t)
             .ok()?
             .get("changelog_entries")?
-            .get("Round 999")?
+            .as_object()?
+            .values()
+            .next()?
             .get("decision_summary")?
             .as_str()
             .map(str::to_string)
@@ -139,16 +141,7 @@ fn append_with_decision_file(dir: &Path, prose: &str) -> (std::process::Output, 
 fn no_prose_field_of_a_changelog_entry_takes_an_inline_shell_argument() {
     let tmp = store_workspace();
     for inline in ["--decision", "--changes", "--verification", "--carry"] {
-        let out = run(
-            tmp.path(),
-            &[
-                "append-changelog-entry",
-                "--entry-id",
-                "Round 999",
-                inline,
-                "text",
-            ],
-        );
+        let out = run(tmp.path(), &["append-changelog-entry", inline, "text"]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success() && stderr.contains("unknown flag"),

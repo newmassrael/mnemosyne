@@ -169,8 +169,8 @@ The following are not supported and policy-rejected:
 - **Edit the audit half of any entry, ever.** The audit half is the
  frozen ledger. No primitive mutates it post-append. This is the source
  of the system's audit integrity.
-- **Delete a ChangelogEntry.** `append-changelog-entry` enforces
- monotonic `entry_id`; there is no `remove-changelog-entry`. If an
+- **Delete a ChangelogEntry.** The ledger is append-only and an entry's
+ `seq` is never rewritten; there is no `remove-changelog-entry`. If an
  entry was authored in error, the publishable half can be neutralized
  (e.g. replaced with `"[Withdrawn — see entry N+k]"`) and a successor
  entry can carry the corrected decision.

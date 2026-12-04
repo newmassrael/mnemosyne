@@ -1379,9 +1379,6 @@ pub struct RedactTermArgs {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AppendChangelogEntryArgs {
-    /// Entry id matching `[schema] entry_id_prefix`. Must be strictly
-    /// monotonic (greater than the last entry's id).
-    pub entry_id: FreshId,
     /// One-sentence headline of the decision.
     pub decision_summary: String,
     /// What concretely changed. File paths, primitives, etc.
@@ -3879,13 +3876,12 @@ impl MnemosyneServer {
     }
 
     #[tool(
-        description = "Append a new ChangelogEntry to the atomic store. entry_id must start with the configured schema.entry_id_prefix (Round 424 conformance gate; pick the next monotonic id by convention). All five atomic fields are required."
+        description = "Append a new ChangelogEntry to the atomic store. The entry is keyed by a content id derived from its body and returned as target_id (Round 1349) — there is no id to supply. It is PENDING until a sequencer stamps its round (CLI `sequence-changelog-entries`); before that, cite it by that id. decision_summary, changes_bullets and verification_bullets are required."
     )]
     async fn append_changelog_entry(
         &self,
         args: Parameters<AppendChangelogEntryArgs>,
     ) -> Result<Json<MutateOutcome>, Refused> {
-        let entry_id = args.0.entry_id.clone();
         let decision = args.0.decision_summary.clone();
         let changes = args.0.changes_bullets.clone();
         let verify = args.0.verification_bullets.clone();
@@ -3896,10 +3892,6 @@ impl MnemosyneServer {
             .map(|r| strip_section_marker(r).to_string())
             .collect();
         let carry = args.0.carry_forward_bullets.clone();
-        // Round 424 — append conformance gate policy, resolved through the
-        // single shared path (CLI + MCP parity).
-        let entry_id_prefix =
-            ops::workspace_entry_id_prefix(&self.workspace).map_err(|e| self.refused(e))?;
         // Round 979 — the same resolver the CLI calls. Two wires into one field
         // must enforce one invariant set, and the way this one does it is by
         // having no second reading of the report to diverge from.
@@ -3927,7 +3919,6 @@ impl MnemosyneServer {
                 store,
                 path,
                 ChangelogEntryDraft {
-                    entry_id: &entry_id,
                     decision_summary: Some(&decision),
                     changes_bullets: &changes,
                     verification_bullets: &verify,
@@ -3939,7 +3930,6 @@ impl MnemosyneServer {
                     population_census: &population_census,
                     verification_runs: &verification_runs,
                 },
-                &entry_id_prefix,
             )
         });
         self.finish_mutate(outcome)
@@ -4757,7 +4747,6 @@ mod tests {
         // key that does not deserialize fails here rather than defaulting to
         // false and recording nothing.
         let args: AppendChangelogEntryArgs = serde_json::from_value(serde_json::json!({
-            "entry_id": "Round 981",
             "decision_summary": "a round that states a census",
             "changes_bullets": ["changed a thing"],
             "verification_bullets": ["checked the thing"],
@@ -4778,7 +4767,8 @@ mod tests {
             .expect("reload");
         let recorded = &store
             .changelog_entries
-            .get("Round 981")
+            .values()
+            .find(|e| e.decision_summary.as_deref() == Some("a round that states a census"))
             .expect("the entry landed")
             .population_census;
         assert_eq!(
@@ -4791,7 +4781,6 @@ mod tests {
         // Non-vacuity: without the flag the same wire records nothing, so the
         // assertion above is about the flag and not about the field's default.
         let bare: AppendChangelogEntryArgs = serde_json::from_value(serde_json::json!({
-            "entry_id": "Round 982",
             "decision_summary": "a round that states none",
             "changes_bullets": ["changed a thing"],
             "verification_bullets": ["checked the thing"],
@@ -4804,7 +4793,8 @@ mod tests {
         assert!(
             store
                 .changelog_entries
-                .get("Round 982")
+                .values()
+                .find(|e| e.decision_summary.as_deref() == Some("a round that states none"))
                 .expect("the entry landed")
                 .population_census
                 .is_empty(),
@@ -4859,7 +4849,6 @@ mod tests {
         // the workspace and not this process's working directory, and a `join`
         // written by hand in the handler would make that untestable.
         let args: AppendChangelogEntryArgs = serde_json::from_value(serde_json::json!({
-            "entry_id": "Round 1316",
             "decision_summary": "a round that files its verification",
             "changes_bullets": ["changed a thing"],
             "verification_bullets": ["the root suite through scripts/verify.sh: exit 0"],
@@ -4884,7 +4873,8 @@ mod tests {
             .expect("reload");
         let filed = &store
             .changelog_entries
-            .get("Round 1316")
+            .values()
+            .find(|e| e.decision_summary.as_deref() == Some("a round that files its verification"))
             .expect("the entry landed")
             .verification_runs;
         assert_eq!(
@@ -4897,7 +4887,6 @@ mod tests {
         // Non-vacuity: without the argument the same wire files nothing, so the
         // assertion above is about the argument and not the field's default.
         let bare: AppendChangelogEntryArgs = serde_json::from_value(serde_json::json!({
-            "entry_id": "Round 1317",
             "decision_summary": "a round that files none",
             "changes_bullets": ["changed a thing"],
             "verification_bullets": ["checked the thing"],
@@ -4910,7 +4899,8 @@ mod tests {
         assert!(
             store
                 .changelog_entries
-                .get("Round 1317")
+                .values()
+                .find(|e| e.decision_summary.as_deref() == Some("a round that files none"))
                 .expect("the entry landed")
                 .verification_runs
                 .is_empty(),
@@ -7020,7 +7010,7 @@ mod tests {
                 != Some(true)
         );
         let entry: AppendChangelogEntryArgs = serde_json::from_value(serde_json::json!({
-            "entry_id": "Round 1", "decision_summary": "a decision naming the section",
+            "decision_summary": "a decision naming the section",
             "changes_bullets": ["a change"], "verification_bullets": ["a check"],
             "impact_refs": ["40"],
         }))
@@ -8622,21 +8612,21 @@ mod tests {
             style_check(StyleCheckArgs) {}
             ."doc" = "spec" seen "cross_doc_reference_explicit" in output;
         query_term_fields_reaches_the_answer:
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the decision names Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the decision names Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
             query_term(QueryTermArgs) {"pattern": "Waits"}
-            ."fields" = ["changes_bullets"] seen "Round 1" in output;
+            ."fields" = ["changes_bullets"] seen "E-428bf70e12c340e5" in output;
         redact_term_scope_reaches_the_answer:
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the decision names Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the decision names Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
             redact_term(RedactTermArgs) {"pattern": "Waits", "replacement": "lingers", "reason": "word", "applied_in": "Round 1", "dry_run": true}
-            ."scope" = "changes_bullets" seen "Round 1" in output;
+            ."scope" = "changes_bullets" seen "E-428bf70e12c340e5" in output;
         redact_term_kind_reaches_the_answer:
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the decision names Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the decision names Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
             redact_term(RedactTermArgs) {"pattern": "Waits", "replacement": "lingers", "reason": "word", "applied_in": "Round 1", "dry_run": true}
             ."kind" = "correction" seen "correction" in output;
         emit_publishable_override_ledger_draft_kind_reaches_the_answer:
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the decision names Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
-            [set_changelog_publishable_decision_summary(SetChangelogPublishableStringArgs) {"entry_id": "Round 1", "value": "the published line names Waits"}]
-            emit_publishable_override_ledger_draft(EmitPublishableOverrideLedgerDraftArgs) {"entry_id": "Round 1", "reason": "word", "applied_in": "Round 1"}
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the decision names Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            [set_changelog_publishable_decision_summary(SetChangelogPublishableStringArgs) {"entry_id": "E-428bf70e12c340e5", "value": "the published line names Waits"}]
+            emit_publishable_override_ledger_draft(EmitPublishableOverrideLedgerDraftArgs) {"entry_id": "E-428bf70e12c340e5", "reason": "word", "applied_in": "Round 1"}
             ."kind" = "correction" seen "correction" in output;
         style_check_severity_reaches_the_answer:
             [add_section(AddSectionArgs) {"section_id": "40", "parent_doc": "spec", "title": "the section"}]
@@ -8644,9 +8634,9 @@ mod tests {
             ."severity" = "warn" seen "warn" in output;
         query_term_scope_reaches_the_answer:
             [import_sections(ImportSectionsArgs) {"sections": [{"section_id": "40", "parent_doc": "spec", "title": "the section"}, {"section_id": "41", "parent_doc": "spec", "title": "the other"}]}]
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the one who Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the one who Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
             query_term(QueryTermArgs) {"pattern": "Waits"}
-            ."scope" = "sections" seen "Round 1" in output;
+            ."scope" = "sections" seen "E-59df4a853fbc8e53" in output;
         query_section_include_related_reaches_the_answer:
             [import_sections(ImportSectionsArgs) {"sections": [{"section_id": "40", "parent_doc": "spec", "title": "the section"}, {"section_id": "41", "parent_doc": "spec", "title": "the other"}]}]
             [set_section_parent_section(SetSectionParentSectionArgs) {"section_id": "41", "parent_section": "40"}]
@@ -8656,17 +8646,17 @@ mod tests {
             // would count once on each side and prove nothing.
             ."include_related" = true seen "outbound_refs" in output;
         redact_term_dry_run_reaches_the_answer:
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the one who Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the one who Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
             redact_term(RedactTermArgs) {"pattern": "Waits", "replacement": "waits", "reason": "case", "applied_in": "Round 1"}
             ."dry_run" = true seen "waits" in store;
         redact_term_case_insensitive_reaches_the_answer:
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the one who Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the one who Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
             redact_term(RedactTermArgs) {"pattern": "waits", "replacement": "lingers", "reason": "word", "applied_in": "Round 1", "dry_run": true}
-            ."case_insensitive" = true seen "Round 1" in output;
+            ."case_insensitive" = true seen "E-59df4a853fbc8e53" in output;
         redact_term_regex_reaches_the_answer:
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the one who Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the one who Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
             redact_term(RedactTermArgs) {"pattern": "W.its", "replacement": "lingers", "reason": "word", "applied_in": "Round 1", "dry_run": true}
-            ."regex" = true seen "Round 1" in output;
+            ."regex" = true seen "E-59df4a853fbc8e53" in output;
         validate_projection_refresh_reaches_the_answer:
             {"docs/.atomic/workspace.atomic.json" = {
                 "schema_version": atomic::CURRENT_SCHEMA_VERSION,
@@ -8679,23 +8669,23 @@ mod tests {
             validate_projection(ValidateProjectionArgs) {}
             ."refresh" = true seen "VIOLATIONS" in output;
         query_term_case_insensitive_reaches_the_answer:
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the one who Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the one who Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
             query_term(QueryTermArgs) {"pattern": "waits"}
-            ."case_insensitive" = true seen "Round 1" in output;
+            ."case_insensitive" = true seen "E-59df4a853fbc8e53" in output;
         query_term_regex_reaches_the_answer:
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the one who Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the one who Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
             query_term(QueryTermArgs) {"pattern": "W.its"}
-            ."regex" = true seen "Round 1" in output;
+            ."regex" = true seen "E-59df4a853fbc8e53" in output;
         query_section_include_changelog_reaches_the_answer:
             [add_section(AddSectionArgs) {"section_id": "40", "parent_doc": "spec", "title": "the section"}]
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "a decision naming the section", "changes_bullets": ["a change"], "verification_bullets": ["a check"], "impact_refs": ["40"]}]
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "a decision naming the section", "changes_bullets": ["a change"], "verification_bullets": ["a check"], "impact_refs": ["40"]}]
             query_section(QuerySectionArgs) {"section_id": "40"}
-            ."include_changelog" = true seen "Round 1" in output;
+            ."include_changelog" = true seen "E-c1bd218365023135" in output;
         list_changelog_limit_reaches_the_answer:
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the first", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 2", "decision_summary": "the second", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the first", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the second", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
             list_changelog(ListChangelogArgs) {}
-            ."limit" = 1 seen "Round 1" in output;
+            ."limit" = 1 seen "E-3cfadcb85b059734" in output;
         add_fact_branch_reaches_the_store:
             [add_frame(AddFrameArgs) {"frame_id": "ground-truth"}]
             [add_section(AddSectionArgs) {"section_id": "sc-01", "parent_doc": "spec", "title": "scene one"}]
@@ -9061,10 +9051,10 @@ mod tests {
             add_section_binding(AddSectionBindingArgs) {"section_id": "40", "file": "src/lib.rs", "kind": "implements"}
             ."symbol" = "the_bound_symbol" seen "the_bound_symbol" in store;
         append_changelog_entry_impact_refs_reaches_the_store:
-            append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "a decision", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}
+            append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "a decision", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}
             ."impact_refs" = ["the-impacted-ref"] seen "the-impacted-ref" in store;
         append_changelog_entry_carry_forward_reaches_the_store:
-            append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "a decision", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}
+            append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "a decision", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}
             ."carry_forward_bullets" = ["the carried item"] seen "the carried item" in store;
         set_entity_kind_parents_reaches_the_store:
             [add_entity_kind(AddEntityKindArgs) {"kind_id": "place"}]
@@ -9261,10 +9251,19 @@ mod tests {
         // `reason` where `kind` goes would pass an echo test and fail this one,
         // because the needle is the TOML key beside its value.
         emit_publishable_override_ledger_draft_reason_reaches_the_answer:
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the decision names Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
-            [set_changelog_publishable_decision_summary(SetChangelogPublishableStringArgs) {"entry_id": "Round 1", "value": "the published line names Waits"}]
-            emit_publishable_override_ledger_draft(EmitPublishableOverrideLedgerDraftArgs) {"entry_id": "Round 1", "reason": "word", "applied_in": "Round 1"}
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the decision names Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            [set_changelog_publishable_decision_summary(SetChangelogPublishableStringArgs) {"entry_id": "E-428bf70e12c340e5", "value": "the published line names Waits"}]
+            emit_publishable_override_ledger_draft(EmitPublishableOverrideLedgerDraftArgs) {"entry_id": "E-428bf70e12c340e5", "reason": "word", "applied_in": "Round 1"}
             ."reason" = "the name is a person's" seen "reason = \\\"the name is a person's\\\"" in output;
+        // THE SAME SLOT QUESTION FOR `applied_in`, for the same reason: the probe
+        // can only see its value echoed. The value here shares nothing with the
+        // entry id or the base's round-one label, so the needle moves only if the
+        // handler wrote this argument into the `applied_in` key of the row.
+        emit_publishable_override_ledger_draft_applied_in_reaches_the_answer:
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the decision names Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            [set_changelog_publishable_decision_summary(SetChangelogPublishableStringArgs) {"entry_id": "E-428bf70e12c340e5", "value": "the published line names Waits"}]
+            emit_publishable_override_ledger_draft(EmitPublishableOverrideLedgerDraftArgs) {"entry_id": "E-428bf70e12c340e5", "reason": "word", "applied_in": "Round 1"}
+            ."applied_in" = "PR 42" seen "applied_in = \\\"PR 42\\\"" in output;
         // THE FOUR THE PROBE SWEEP CANNOT REACH. Its value comes from the
         // schema, and these four are the shapes the schema describes no value
         // for — three closed enums behind a `$ref`, whose members serde would
@@ -9697,10 +9696,10 @@ mod tests {
             @branch_story
             set_disclosure(SetDisclosureArgs) {"telling_id": "t-quiet", "fact_id": "f-at-b", "mode": "state"};
         append_changelog_entry_probed:
-            append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the decision", "changes_bullets": ["a change"], "verification_bullets": ["a check"]};
+            append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the decision", "changes_bullets": ["a change"], "verification_bullets": ["a check"]};
         query_changelog_entry_probed:
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the decision", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
-            query_changelog_entry(QueryChangelogEntryArgs) {"entry_id": "Round 1"};
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the decision", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            query_changelog_entry(QueryChangelogEntryArgs) {"entry_id": "E-579e82aa27ab32a5"};
         set_section_parent_doc_probed:
             @branch_story
             set_section_parent_doc(SetSectionParentDocArgs) {"section_id": "sc-01", "parent_doc": "other"};
@@ -9752,31 +9751,41 @@ mod tests {
             [add_section(AddSectionArgs) {"section_id": "sc-05", "parent_doc": "spec", "title": "five"}]
             remove_section(RemoveSectionArgs) {"section_id": "sc-05", "reason": "the scene was cut"};
         set_changelog_publishable_decision_summary_probed:
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the decision", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
-            set_changelog_publishable_decision_summary(SetChangelogPublishableStringArgs) {"entry_id": "Round 1", "value": "the published line"};
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the decision", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            set_changelog_publishable_decision_summary(SetChangelogPublishableStringArgs) {"entry_id": "E-579e82aa27ab32a5", "value": "the published line"};
         set_changelog_publishable_changes_probed:
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the decision", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
-            set_changelog_publishable_changes(SetChangelogPublishableBulletsArgs) {"entry_id": "Round 1", "bullets": ["the published change"]};
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the decision", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            set_changelog_publishable_changes(SetChangelogPublishableBulletsArgs) {"entry_id": "E-579e82aa27ab32a5", "bullets": ["the published change"]};
         set_changelog_publishable_verification_probed:
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the decision", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
-            set_changelog_publishable_verification(SetChangelogPublishableBulletsArgs) {"entry_id": "Round 1", "bullets": ["the published check"]};
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the decision", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            set_changelog_publishable_verification(SetChangelogPublishableBulletsArgs) {"entry_id": "E-579e82aa27ab32a5", "bullets": ["the published check"]};
         set_changelog_publishable_carry_forward_probed:
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the decision", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
-            set_changelog_publishable_carry_forward(SetChangelogPublishableBulletsArgs) {"entry_id": "Round 1", "bullets": ["the published carry"]};
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the decision", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            set_changelog_publishable_carry_forward(SetChangelogPublishableBulletsArgs) {"entry_id": "E-579e82aa27ab32a5", "bullets": ["the published carry"]};
         set_changelog_publishable_impact_refs_probed:
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the decision", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
-            set_changelog_publishable_impact_refs(SetChangelogPublishableBulletsArgs) {"entry_id": "Round 1", "bullets": ["sc-01"]};
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the decision", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            set_changelog_publishable_impact_refs(SetChangelogPublishableBulletsArgs) {"entry_id": "E-579e82aa27ab32a5", "bullets": ["sc-01"]};
         query_term_probed:
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the decision names Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the decision names Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
             query_term(QueryTermArgs) {"pattern": "Waits"};
         redact_term_probed:
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the decision names Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the decision names Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
             redact_term(RedactTermArgs) {"pattern": "Waits", "replacement": "lingers", "reason": "word", "applied_in": "Round 1", "dry_run": false};
         emit_publishable_override_ledger_draft_probed:
-            [append_changelog_entry(AppendChangelogEntryArgs) {"entry_id": "Round 1", "decision_summary": "the decision names Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
-            [set_changelog_publishable_decision_summary(SetChangelogPublishableStringArgs) {"entry_id": "Round 1", "value": "the published line names Waits"}]
-            emit_publishable_override_ledger_draft(EmitPublishableOverrideLedgerDraftArgs) {"entry_id": "Round 1", "reason": "word", "applied_in": "Round 1"}
-            except "reason";
+            [append_changelog_entry(AppendChangelogEntryArgs) {"decision_summary": "the decision names Waits", "changes_bullets": ["a change"], "verification_bullets": ["a check"]}]
+            [set_changelog_publishable_decision_summary(SetChangelogPublishableStringArgs) {"entry_id": "E-428bf70e12c340e5", "value": "the published line names Waits"}]
+            emit_publishable_override_ledger_draft(EmitPublishableOverrideLedgerDraftArgs) {"entry_id": "E-428bf70e12c340e5", "reason": "word", "applied_in": "Round 1"}
+            // Both are free text the tool writes into the draft row and never
+            // checks: `applied_in` is a breadcrumb ("commit ref, PR id, etc."),
+            // like `reason`, so a value naming nothing is echoed, not refused.
+            // The probe once concluded about `applied_in` only because the
+            // fixture's entry was keyed by a round-one label too, so stripping the echo
+            // also stripped the entry id; with a content-id key that
+            // coincidence is gone and the probe says what was always true.
+            // Both are proved instead by the differential cases
+            // `emit_publishable_override_ledger_draft_{reason,applied_in}_reaches_the_answer`.
+            except "reason"
+            except "applied_in";
         add_fact_probed:
             @branch_story
             add_fact(atomic::FactImport) {"fact_id": "f-new", "frame": "ground-truth", "claim": "the lamp is lit", "canon_from": "sc-01", "evidence": ["sc-01"]};

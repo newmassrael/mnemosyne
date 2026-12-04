@@ -86,10 +86,10 @@ ci-plan = { path = "../../tools/ci-plan" }
 # target, or only a string that appears in the file — is exactly what a text
 # search cannot tell apart.
 toml = { workspace = true }
-# The ledger tests ask whether an entry id carries a round pin. That question
-# already has one answer in production (`project::parse_round_number`, the
-# resolver the changelog projection keys on), so the tests borrow it rather
-# than re-deciding what a pin looks like.
+# The ledger tests ask whether every entry is filed under a round. That
+# question already has one answer in production (`ledger_seq`, the classifier
+# the projection, validate-workspace and the sequencer read), so the tests
+# borrow it rather than re-deciding what dates an entry.
 mnemosyne-atomic = { path = "../mnemosyne-atomic" }
 # The backlog walk asks each contract in `tests/` which pair of reads it judges,
 # by reading the `const DECLARES` out of its source. See the workspace entry.

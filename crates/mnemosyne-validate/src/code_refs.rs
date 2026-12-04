@@ -4586,6 +4586,23 @@ pub fn normalize_entry_citation(prefix: &str, s: &str) -> Option<String> {
     Some(format!("{}{}", prefix, num))
 }
 
+/// The citation an ENTRY answers to (Round 1349): `<prefix><seq>` for an entry
+/// that holds a seq — a stamped content id or a migrated `Round N` key — and the
+/// normalized key for a legacy label ([`normalize_entry_citation`]). `None` for a
+/// pending entry, which no `<prefix><number>` citation can name yet: before its
+/// landing it is cited by its content id, which resolves as an exact key.
+///
+/// This and [`normalize_entry_citation`] are the two halves of one resolver: pass
+/// the cited text through the second and every entry through this one, and
+/// compare.
+pub fn entry_citation_name(prefix: &str, entry_id: &str, seq: Option<u64>) -> Option<String> {
+    match seq {
+        Some(seq) if !prefix.is_empty() => Some(format!("{prefix}{seq}")),
+        Some(_) => None,
+        None => normalize_entry_citation(prefix, entry_id),
+    }
+}
+
 /// Read `<digits>(.<digits>)?` from the start of `s`. Returns the
 /// matched substring, or `None` if `s` does not start with a digit.
 /// Trailing `.` without fractional digits is not consumed.
@@ -5041,12 +5058,13 @@ impl SetEqualityValidator {
         let orphan_ledger = self.orphan_ledger.as_slice();
 
         // valid_entry_ids must match the shape produced by `extract_citations`,
-        // which returns `<prefix><number>` (e.g. "Round 293"). Both ledger key
-        // shapes normalize through the one shared resolver.
+        // which returns `<prefix><number>` (e.g. "Round 293"). Every entry names
+        // itself through the one shared resolver: a seq as `<prefix><seq>`, a
+        // legacy label through its key (Round 1349).
         let valid_entry_ids: BTreeSet<String> = snapshot
-            .changelog_entry_ids
+            .changelog_entries
             .iter()
-            .filter_map(|k| normalize_entry_citation(prefix, k))
+            .filter_map(|(k, seq)| entry_citation_name(prefix, k, *seq))
             .collect();
         let section_id_set = &snapshot.section_ids_with_implied_parents;
 

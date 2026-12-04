@@ -117,7 +117,6 @@ fn write_workspace(ws: &Path) {
 /// Verification prose that CLAIMS a run, in the shape the gate's predicate
 /// recognises — which is the shape 380 entries of the real ledger are in.
 fn write_prose(ws: &Path, claiming: bool) {
-    fs::write(ws.join("decision.txt"), "a round that ran its suite\n").unwrap();
     fs::write(ws.join("changes.txt"), "- changed a thing\n").unwrap();
     fs::write(
         ws.join("verify.txt"),
@@ -130,11 +129,18 @@ fn write_prose(ws: &Path, claiming: bool) {
     .unwrap();
 }
 
-fn append(ws: &Path, entry: &str, extra: &[&str]) -> std::process::Output {
+/// Append one entry and give back the content id its receipt names (absent when
+/// the append was refused). The ledger keys an entry by an id derived from its
+/// body, so `label` goes into the decision prose: two appends with different
+/// labels are two entries, never one refused as already frozen.
+fn append(ws: &Path, label: &str, extra: &[&str]) -> (std::process::Output, Option<String>) {
+    fs::write(
+        ws.join("decision.txt"),
+        format!("a round that ran its suite: {label}\n"),
+    )
+    .unwrap();
     let mut args = vec![
         "append-changelog-entry",
-        "--entry-id",
-        entry,
         "--decision-file",
         "decision.txt",
         "--changes-file",
@@ -143,7 +149,35 @@ fn append(ws: &Path, entry: &str, extra: &[&str]) -> std::process::Output {
         "verify.txt",
     ];
     args.extend_from_slice(extra);
-    run(ws, &args)
+    let out = run(ws, &args);
+    let id = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("target_id: "))
+        .map(|id| id.trim().to_string());
+    (out, id)
+}
+
+/// The content id of an append that must have succeeded.
+fn landed(appended: (std::process::Output, Option<String>)) -> String {
+    let (out, id) = appended;
+    assert!(
+        out.status.success(),
+        "append failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    id.expect("a successful append names the entry it wrote")
+}
+
+/// Stamp the round on every pending entry. A ledger seals in round order and a
+/// pending entry has no place in that order, so a fixture that seals its ledger
+/// sequences each entry before it commits.
+fn sequence(ws: &Path) {
+    let out = run(ws, &["sequence-changelog-entries"]);
+    assert!(
+        out.status.success(),
+        "sequence-changelog-entries: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// THE VERDICT IN THE LEDGER IS THE RECORD'S, VERBATIM.
@@ -160,20 +194,15 @@ fn record_verification_files_exactly_what_the_wrappers_record_says() {
     let command = "cargo test --workspace --locked --no-fail-fast";
     fs::write(ws.join("logs/root.log"), record(command, 0)).unwrap();
 
-    let out = append(
+    let id = landed(append(
         ws,
-        "Round 1316",
+        "adopting",
         &["--record-verification", "logs/root.log"],
-    );
-    assert!(
-        out.status.success(),
-        "append failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    ));
 
     let store = read_store(ws);
     let filed = store
-        .pointer("/changelog_entries/Round 1316/verification_runs")
+        .pointer(&format!("/changelog_entries/{id}/verification_runs"))
         .expect("the entry files no verification run at all");
     assert_eq!(
         *filed,
@@ -208,25 +237,20 @@ fn record_verification_files_every_run_a_round_hands_it() {
     )
     .unwrap();
 
-    let out = append(
+    let id = landed(append(
         ws,
-        "Round 1316",
+        "adopting",
         &[
             "--record-verification",
             "logs/root.log",
             "--record-verification",
             "logs/side.log",
         ],
-    );
-    assert!(
-        out.status.success(),
-        "append failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    ));
 
     let store = read_store(ws);
     let filed = store
-        .pointer("/changelog_entries/Round 1316/verification_runs")
+        .pointer(&format!("/changelog_entries/{id}/verification_runs"))
         .and_then(|v| v.as_array())
         .expect("the entry files no verification run at all")
         .clone();
@@ -261,9 +285,9 @@ fn a_record_whose_wrapper_never_finished_is_refused() {
         .join("\n");
     fs::write(ws.join("logs/killed.log"), truncated).unwrap();
 
-    let out = append(
+    let (out, _) = append(
         ws,
-        "Round 1316",
+        "adopting",
         &["--record-verification", "logs/killed.log"],
     );
     let said =
@@ -278,9 +302,9 @@ fn a_record_whose_wrapper_never_finished_is_refused() {
     );
     assert!(
         !ws.join("docs/.atomic/workspace.atomic.json").exists()
-            || read_store(ws)
-                .pointer("/changelog_entries/Round 1316")
-                .is_none(),
+            || read_store(ws)["changelog_entries"]
+                .as_object()
+                .is_some_and(serde_json::Map::is_empty),
         "the append was refused and the entry landed anyway"
     );
 }
@@ -298,9 +322,9 @@ fn a_record_that_names_no_command_is_refused() {
     )
     .unwrap();
 
-    let out = append(
+    let (out, _) = append(
         ws,
-        "Round 1316",
+        "adopting",
         &["--record-verification", "logs/headless.log"],
     );
     let said =
@@ -320,7 +344,7 @@ fn an_append_that_does_not_ask_files_no_run() {
     write_workspace(ws);
     write_prose(ws, false);
 
-    assert!(append(ws, "Round 1316", &[]).status.success());
+    landed(append(ws, "adopting", &[]));
     let raw = fs::read_to_string(ws.join("docs/.atomic/workspace.atomic.json")).unwrap();
     assert!(
         !raw.contains("verification_runs"),
@@ -350,16 +374,11 @@ fn adopted(ws: &Path) {
     .unwrap();
     git(ws, &["init", "--quiet"]);
     commit_all(ws, "baseline");
-    assert!(
-        append(
-            ws,
-            "Round 1316",
-            &["--record-verification", "logs/root.log"]
-        )
-        .status
-        .success(),
-        "the fixture's adopting round did not append"
-    );
+    landed(append(
+        ws,
+        "adopting",
+        &["--record-verification", "logs/root.log"],
+    ));
     commit_all(ws, "the round that adopted the record");
 }
 
@@ -374,26 +393,24 @@ fn adopted(ws: &Path) {
 fn an_uncommitted_entry_that_claims_a_run_and_files_none_is_rejected() {
     let green = TempDir::new().unwrap();
     adopted(green.path());
-    assert!(append(
+    landed(append(
         green.path(),
-        "Round 1317",
-        &["--record-verification", "logs/root.log"]
-    )
-    .status
-    .success());
+        "next",
+        &["--record-verification", "logs/root.log"],
+    ));
     let (ok, said) = validated(green.path());
     assert!(ok, "an entry that filed its run was rejected: {said}");
 
     let red = TempDir::new().unwrap();
     adopted(red.path());
-    assert!(append(red.path(), "Round 1317", &[]).status.success());
+    let id = landed(append(red.path(), "next", &[]));
     let (ok, said) = validated(red.path());
     assert!(
         !ok,
         "an entry claiming a run it does not file was accepted: {said}"
     );
     assert!(
-        said.contains("Round 1317"),
+        said.contains(&format!("{id}:")),
         "the rejection does not name the entry: {said}"
     );
 }
@@ -416,10 +433,10 @@ fn a_verdict_written_as_a_tally_or_a_sealed_exit_is_a_claim() {
         let ws = tmp.path();
         adopted(ws);
         fs::write(ws.join("verify.txt"), prose).unwrap();
-        assert!(append(ws, "Round 1317", &[]).status.success());
+        let id = landed(append(ws, "next", &[]));
         let (ok, said) = validated(ws);
         assert!(
-            !ok && said.contains("Round 1317"),
+            !ok && said.contains(&format!("{id}:")),
             "a verdict written as `{}` claimed no run: {said}",
             prose.trim()
         );
@@ -440,7 +457,7 @@ fn prose_that_names_no_status_and_no_tally_claims_no_run() {
         let ws = tmp.path();
         adopted(ws);
         fs::write(ws.join("verify.txt"), prose).unwrap();
-        assert!(append(ws, "Round 1317", &[]).status.success());
+        landed(append(ws, "next", &[]));
         let (ok, said) = validated(ws);
         assert!(
             ok,
@@ -468,13 +485,11 @@ fn a_filed_record_counts_as_a_claim_however_the_prose_reads() {
         "- read the two call sites and the header above them\n",
     )
     .unwrap();
-    assert!(append(
+    landed(append(
         ws,
-        "Round 1317",
-        &["--record-verification", "logs/root.log"]
-    )
-    .status
-    .success());
+        "next",
+        &["--record-verification", "logs/root.log"],
+    ));
     let measured = record_line(ws);
     assert!(
         measured.contains("1 uncommitted"),
@@ -553,7 +568,7 @@ fn an_entry_the_tip_commit_added_without_its_run_is_caught_after_the_commit() {
     let ws = tmp.path();
     adopted(ws);
 
-    assert!(append(ws, "Round 1317", &[]).status.success());
+    let id = landed(append(ws, "next", &[]));
     commit_all(ws, "a round that claims a run and files none");
 
     let (ok, said) = validated(ws);
@@ -562,7 +577,7 @@ fn an_entry_the_tip_commit_added_without_its_run_is_caught_after_the_commit() {
         "the entry landed in a commit and nothing said so: {said}"
     );
     assert!(
-        said.contains("Round 1317"),
+        said.contains(&format!("{id}:")),
         "the rejection does not name the entry: {said}"
     );
 }
@@ -595,7 +610,7 @@ fn each_state_of_the_check_says_which_one_it_is() {
     write_prose(bare.path(), true);
     git(bare.path(), &["init", "--quiet"]);
     commit_all(bare.path(), "baseline");
-    assert!(append(bare.path(), "Round 1316", &[]).status.success());
+    landed(append(bare.path(), "adopting", &[]));
     said.push(("not adopted", record_line(bare.path())));
 
     // Undecidable: no repository at all, so which entries this commit adds
@@ -608,25 +623,21 @@ fn each_state_of_the_check_says_which_one_it_is() {
         record("cargo test --workspace", 0),
     )
     .unwrap();
-    assert!(append(
+    landed(append(
         nogit.path(),
-        "Round 1316",
-        &["--record-verification", "logs/root.log"]
-    )
-    .status
-    .success());
+        "adopting",
+        &["--record-verification", "logs/root.log"],
+    ));
     said.push(("no git", record_line(nogit.path())));
 
     // Measured: adopted, with an entry in reach.
     let live = TempDir::new().unwrap();
     adopted(live.path());
-    assert!(append(
+    landed(append(
         live.path(),
-        "Round 1317",
-        &["--record-verification", "logs/root.log"]
-    )
-    .status
-    .success());
+        "next",
+        &["--record-verification", "logs/root.log"],
+    ));
     let measured = record_line(live.path());
     assert!(
         measured.contains("1 uncommitted"),
@@ -676,7 +687,7 @@ fn adoption_does_not_reach_back_to_what_was_already_written() {
 
     // A round from before the record existed: claims a run, files none, and is
     // now frozen in the tip commit.
-    assert!(append(ws, "Round 1315", &[]).status.success());
+    let before = landed(append(ws, "before the record", &[]));
     commit_all(ws, "a round from before the record existed");
     let (ok, said) = validated(ws);
     assert!(
@@ -691,13 +702,11 @@ fn adoption_does_not_reach_back_to_what_was_already_written() {
 
     // The adopting round, in the working tree. It files its own run — and the
     // frozen entry the tip commit carries must not become a violation for it.
-    assert!(append(
+    landed(append(
         ws,
-        "Round 1316",
-        &["--record-verification", "logs/root.log"]
-    )
-    .status
-    .success());
+        "adopting",
+        &["--record-verification", "logs/root.log"],
+    ));
     let (ok, said) = validated(ws);
     assert!(
         ok,
@@ -705,7 +714,7 @@ fn adoption_does_not_reach_back_to_what_was_already_written() {
          which is a finding nobody can act on: {said}"
     );
     assert!(
-        !said.contains("Round 1315:"),
+        !said.contains(&format!("{before}:")),
         "the gate named a frozen entry written before the rule: {said}"
     );
 
@@ -714,7 +723,7 @@ fn adoption_does_not_reach_back_to_what_was_already_written() {
     // before the record existed — HEAD~1 is what it was authored on top of, and
     // HEAD~1 had adopted nothing. A gate that asked only "does the ledger file a
     // run now" would answer yes here and turn a frozen entry into a finding.
-    assert!(append(ws, "Round 1317", &[]).status.success());
+    let rode_along = landed(append(ws, "next", &[]));
     commit_all(ws, "the adoption, and a round that rode along with it");
     let (ok, said) = validated(ws);
     assert!(
@@ -723,7 +732,7 @@ fn adoption_does_not_reach_back_to_what_was_already_written() {
          rule that commit introduced: {said}"
     );
     assert!(
-        !said.contains("Round 1317:"),
+        !said.contains(&format!("{rode_along}:")),
         "the gate named an entry written before its own arm had adopted the \
          record: {said}"
     );
@@ -769,15 +778,18 @@ fn a_sealed_ledger_is_read_whole_at_every_revision() {
     commit_all(ws, "baseline");
 
     // A round from before the record, then the adopting round and one after it.
-    assert!(append(ws, "Round 1315", &[]).status.success());
+    // Each is sequenced before it commits: only an entry with a round seals.
+    landed(append(ws, "before the record", &[]));
+    sequence(ws);
     commit_all(ws, "a round from before the record existed");
-    for entry in ["Round 1316", "Round 1317"] {
-        assert!(
-            append(ws, entry, &["--record-verification", "logs/root.log"])
-                .status
-                .success()
-        );
-        commit_all(ws, entry);
+    for label in ["adopting", "next"] {
+        landed(append(
+            ws,
+            label,
+            &["--record-verification", "logs/root.log"],
+        ));
+        sequence(ws);
+        commit_all(ws, label);
     }
     let out = run(
         ws,
@@ -815,8 +827,9 @@ fn a_sealed_ledger_is_read_whole_at_every_revision() {
 
     // Direction 2: seal the recorded rounds too, so the open tail files no run.
     write_prose(ws, false);
-    for entry in ["Round 1318", "Round 1319"] {
-        assert!(append(ws, entry, &[]).status.success());
+    for label in ["later one", "later two"] {
+        landed(append(ws, label, &[]));
+        sequence(ws);
     }
     commit_all(ws, "two rounds that claim no run");
     assert_eq!(
@@ -828,7 +841,8 @@ fn a_sealed_ledger_is_read_whole_at_every_revision() {
     assert!(ok, "rounds that claim no run were rejected: {said}");
 
     write_prose(ws, true);
-    assert!(append(ws, "Round 1320", &[]).status.success());
+    let id = landed(append(ws, "claims a run", &[]));
+    sequence(ws);
     commit_all(ws, "a round that claims a run and files none");
     let (ok, said) = validated(ws);
     assert!(
@@ -837,7 +851,7 @@ fn a_sealed_ledger_is_read_whole_at_every_revision() {
          that files no run passed: {said}"
     );
     assert!(
-        said.contains("Round 1320"),
+        said.contains(&format!("{id}:")),
         "the rejection does not name the entry: {said}"
     );
 }
@@ -857,13 +871,11 @@ fn the_check_reads_the_committed_store_under_a_hooks_git_dir() {
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path();
     adopted(ws);
-    assert!(append(
+    landed(append(
         ws,
-        "Round 1317",
-        &["--record-verification", "logs/root.log"]
-    )
-    .status
-    .success());
+        "next",
+        &["--record-verification", "logs/root.log"],
+    ));
 
     let control = record_line(ws);
     assert!(

@@ -41,7 +41,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::{AtomicChangelogEntry, AtomicStoreError, PopulationCensus, VerificationRun};
+use crate::{
+    ledger_seq, AtomicChangelogEntry, AtomicStoreError, PopulationCensus, VerificationRun,
+};
 
 /// Where the sealed part of a store's ledger lives. Persisted in the main file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,24 +207,6 @@ pub(crate) fn attach_segment_ids(layout: &mut Option<LedgerLayout>, ids: Vec<BTr
     }
 }
 
-/// The order entries are sealed in: an id's leading text, then its first number as a
-/// number, then the whole id. `Round 999` seals before `Round 1000`, and two ids no
-/// number tells apart still have one order.
-fn seal_key(id: &str) -> (String, u64, String) {
-    let start = id.find(|c: char| c.is_ascii_digit());
-    let (prefix, number) = match start {
-        Some(at) => {
-            let digits: String = id[at..].chars().take_while(char::is_ascii_digit).collect();
-            (
-                id[..at].to_string(),
-                digits.parse::<u64>().unwrap_or(u64::MAX),
-            )
-        }
-        None => (id.to_string(), u64::MAX),
-    };
-    (prefix, number, id.to_string())
-}
-
 /// Write `bytes` to `path` through a temporary file, unless the file already holds
 /// exactly them (a sealed segment that did not change is not touched).
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), AtomicStoreError> {
@@ -287,10 +271,21 @@ pub(crate) fn write_segments(
         segment.sha256 = sha256_hex(&bytes);
         segment.entries = segment.ids.len() as u32;
     }
+    // The order entries are sealed in is the ledger's own (Round 1349,
+    // `ledger_seq::order_key`): a seq or a legacy label's round as a number, so
+    // round 999 seals before round 1000. A PENDING entry is never sealed — it has no
+    // place in the order yet, and a segment is sealed in order and never re-cut.
     let per = layout.segment_entries as usize;
-    while per > 0 && remaining.len() > per {
-        let mut order: Vec<&String> = remaining.keys().collect();
-        order.sort_by_key(|id| seal_key(id));
+    loop {
+        let mut order: Vec<&String> = remaining
+            .iter()
+            .filter(|(id, e)| ledger_seq::position(id, e) != ledger_seq::LedgerPosition::Pending)
+            .map(|(id, _)| id)
+            .collect();
+        if per == 0 || order.len() <= per {
+            break;
+        }
+        order.sort_by_key(|id| ledger_seq::order_key(id, &remaining[id.as_str()]));
         let sealed: BTreeSet<String> = order.into_iter().take(per).cloned().collect();
         let file = format!("ledger/segment-{:04}.json", layout.segments.len() + 1);
         let members = sealed
@@ -328,6 +323,10 @@ where
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ChangelogEntryOnDisk {
+    /// Round 1349 — written first, so a reader meets an entry's place in the ledger
+    /// before its body; absent while the entry is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decision_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -399,6 +398,7 @@ impl From<AtomicChangelogEntry> for ChangelogEntryOnDisk {
                 &e.publishable_carry_forward_bullets,
                 &e.carry_forward_bullets,
             ),
+            seq: e.seq,
             decision_summary: e.decision_summary,
             changes_bullets: e.changes_bullets,
             verification_bullets: e.verification_bullets,
@@ -428,6 +428,7 @@ impl From<ChangelogEntryOnDisk> for AtomicChangelogEntry {
             publishable_carry_forward_bullets: d
                 .publishable_carry_forward_bullets
                 .unwrap_or_else(|| d.carry_forward_bullets.clone()),
+            seq: d.seq,
             decision_summary: d.decision_summary,
             changes_bullets: d.changes_bullets,
             verification_bullets: d.verification_bullets,
@@ -548,12 +549,69 @@ mod tests {
 
     #[test]
     fn seal_order_reads_a_round_number_as_a_number() {
-        let mut ids = vec!["Round 1000", "Round 999", "Round 10", "Round 311y497"];
-        ids.sort_by_key(|id| seal_key(id));
+        // A label's round and a seq are one number line: a content id stamped 1001
+        // seals after the label that opened with 1000, a pending one after all.
+        let at = |seq: Option<u64>| AtomicChangelogEntry {
+            seq,
+            ..Default::default()
+        };
+        let mut ids = vec![
+            ("E-00000000000000ff", None),
+            ("Round 1000", None),
+            ("E-0000000000000001", Some(1001)),
+            ("Round 999", Some(999)),
+            ("Round 10", None),
+            ("Round 311y497", None),
+        ];
+        ids.sort_by_key(|(id, seq)| ledger_seq::order_key(id, &at(*seq)));
+        let ids: Vec<&str> = ids.into_iter().map(|(id, _)| id).collect();
         assert_eq!(
             ids,
-            ["Round 10", "Round 311y497", "Round 999", "Round 1000"]
+            [
+                "Round 10",
+                "Round 311y497",
+                "Round 999",
+                "Round 1000",
+                "E-0000000000000001",
+                "E-00000000000000ff"
+            ]
         );
+    }
+
+    #[test]
+    fn a_pending_entry_is_never_sealed() {
+        let dir = TempDir::new().unwrap();
+        let main = dir.path().join("workspace.atomic.json");
+        let mut store = store_of(5);
+        for n in 0..3u32 {
+            store
+                .changelog_entries
+                .insert(format!("E-{n:016x}"), entry(100 + n));
+        }
+        store.ledger_layout = Some(LedgerLayout {
+            segment_entries: 2,
+            segments: Vec::new(),
+        });
+        store.save(&main).unwrap();
+        let read = AtomicStore::load(&main).unwrap();
+        let sealed: BTreeSet<&String> = read
+            .ledger_layout
+            .as_ref()
+            .unwrap()
+            .segments
+            .iter()
+            .flat_map(|s| s.ids.iter())
+            .collect();
+        assert_eq!(
+            sealed.len(),
+            4,
+            "five ordered entries in segments of two seal four"
+        );
+        assert!(
+            sealed.iter().all(|id| !id.starts_with("E-")),
+            "a pending entry has no place in the order, so no segment holds it: {sealed:?}"
+        );
+        assert_eq!(read.changelog_entries, store.changelog_entries);
     }
 
     #[test]

@@ -65,20 +65,6 @@ pub fn section_entity_id(section_id: &str) -> u64 {
     u64::from_be_bytes(head)
 }
 
-/// Parse the round ordinal out of a changelog `entry_id`. Keys are prose of the
-/// form `Round <N> — …` (or bare `Round <N>`); the ordinal is the run of digits
-/// after the `Round ` prefix. `None` for any key that does not name a round —
-/// such entries are not projected (they are not changelog rounds).
-///
-/// Deriving the ordinal here is the deliberate Convergence-B resolution of the
-/// "round number trapped in the prose key" debt: the JSON authoring key stays
-/// prose, the index reads a real `u64` at projection time.
-pub fn parse_round_number(entry_id: &str) -> Option<u64> {
-    let rest = entry_id.strip_prefix("Round ")?;
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
-}
-
 impl AtomicStore {
     /// Project every Section into a canonical [`SectionFact`] on `branch_id`.
     pub fn project_section_facts(&self, branch_id: u64) -> Vec<SectionFact> {
@@ -134,18 +120,20 @@ impl AtomicStore {
         out
     }
 
-    /// Project every round-numbered changelog entry into a [`ChangelogEntryFact`]
-    /// on `branch_id`. `round_number` (also the `entity_id` and `valid_from`,
-    /// since the ordinal is this entity's identity *and* its logical clock) is
-    /// parsed from the prose key; `summary` is the audit `decision_summary`,
-    /// falling back to the key itself for legacy entries that predate the
-    /// required-summary gate. Entries whose key does not name a round are
-    /// skipped (see [`parse_round_number`]).
+    /// Project every changelog entry filed under a round into a
+    /// [`ChangelogEntryFact`] on `branch_id`. `round_number` (also the
+    /// `entity_id` and `valid_from`, since the ordinal is this entity's identity
+    /// *and* its logical clock) is the round the entry is filed under
+    /// ([`crate::ledger_seq::filed_round`]: its seq, or a legacy label's number;
+    /// Round 1349); `summary` is the audit `decision_summary`, falling back to
+    /// the key itself for legacy entries that predate the required-summary gate.
+    /// A pending entry is skipped: it has no place on the logical clock until a
+    /// sequencer stamps it.
     pub fn project_changelog_entry_facts(&self, branch_id: u64) -> Vec<ChangelogEntryFact> {
         self.changelog_entries
             .iter()
             .filter_map(|(entry_id, entry)| {
-                let round_number = parse_round_number(entry_id)?;
+                let round_number = crate::ledger_seq::filed_round(entry_id, entry)?;
                 let summary = entry
                     .decision_summary
                     .clone()
@@ -292,11 +280,20 @@ mod tests {
     }
 
     #[test]
-    fn parse_round_number_forms() {
-        assert_eq!(parse_round_number("Round 329 — Convergence B"), Some(329));
-        assert_eq!(parse_round_number("Round 81"), Some(81));
-        assert_eq!(parse_round_number("MD-DELETION-RATIFY"), None);
-        assert_eq!(parse_round_number("Round abc"), None);
+    fn a_sequenced_entry_projects_at_its_seq_and_a_pending_one_not_at_all() {
+        let stamped = AtomicChangelogEntry {
+            seq: Some(1349),
+            ..entry(Some("stamped"))
+        };
+        let store = store_with_entries(vec![
+            ("E-00000000000000aa", stamped),
+            ("E-00000000000000bb", entry(Some("pending"))),
+        ]);
+        let facts = store.project_changelog_entry_facts(MAIN_BRANCH_ID);
+        assert_eq!(facts.len(), 1, "{facts:?}");
+        assert_eq!(facts[0].round_number, 1349);
+        assert_eq!(facts[0].key.entity_id, 1349);
+        assert_eq!(facts[0].summary, "stamped");
     }
 
     #[test]

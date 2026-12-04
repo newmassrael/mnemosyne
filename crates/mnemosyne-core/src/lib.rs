@@ -274,7 +274,10 @@ pub trait AtomicStoreView: Send + Sync {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AtomicSnapshot {
-    pub changelog_entry_ids: BTreeSet<String>,
+    /// Every changelog entry id with the seq it holds (Round 1349). A `Round N`
+    /// citation names a seq; a legacy label is cited by its own key; a pending
+    /// entry (`None`, content id) by nothing but its key.
+    pub changelog_entries: BTreeMap<String, Option<u64>>,
     /// Section-id set including implied parent prefixes derived from
     /// `/` path components (mirror of `AtomicStore::atomic_section_id_set`).
     pub section_ids_with_implied_parents: BTreeSet<String>,

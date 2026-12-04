@@ -97,7 +97,9 @@ when the project never numbers its history rows.
  bullet. The parser captures digits + dot-separator chain immediately
  after the prefix and emits `entry_id = "{prefix}{digits}"`. Empty
  prefix disables capture; bullets in the changelog section become
- free-form text.
+ free-form text. In the atomic store it is also the word a round is cited
+ with: `{prefix}{seq}` names the entry whose `seq` that is (Round 1349).
+ An appended entry's KEY is a derived content id, not `{prefix}{number}`.
 - **`anchor_convention`** — diagnostic label only in the current round
  (Round 144). The parser still derives `section_id` from numbered headings
  (`## 7.` → `"7"`) and slugifies unnumbered titles.
@@ -1115,12 +1117,13 @@ sections:
 
 ```bash
 mnemosyne-cli append-changelog-entry \
-  --entry-id "Rev 2026-05-01" \
   --decision-file /tmp/rev-decision.txt \
   --changes-file /tmp/rev-changes.txt \
   --verification-file /tmp/rev-verify.txt \
   --impact "scxml-3.13,scxml-3.14" \
   --carry-file /tmp/rev-carry.txt
+# the entry is pending under the content id it printed; give it its round
+mnemosyne-cli sequence-changelog-entries --entry <that id>
 ```
 
 `AtomicSection.normative_excerpt.text` is an **EPUB-projected cache**

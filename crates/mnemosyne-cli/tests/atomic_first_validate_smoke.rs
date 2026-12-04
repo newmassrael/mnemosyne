@@ -86,8 +86,6 @@ fn validate_workspace_passes_on_clean_store() {
     Command::new(cli_binary())
         .args([
             "append-changelog-entry",
-            "--entry-id",
-            "Round 999",
             "--decision-file",
             decision_path.to_str().unwrap(),
             "--changes-file",
@@ -142,8 +140,6 @@ fn validate_workspace_rejects_atomic_orphan_ref() {
     Command::new(cli_binary())
         .args([
             "append-changelog-entry",
-            "--entry-id",
-            "Round 999",
             "--decision-file",
             decision_path.to_str().unwrap(),
             "--changes-file",

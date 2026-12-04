@@ -44,44 +44,24 @@ fn atomic_section_legacy_carry_unaffected() {
 
 #[test]
 fn atomic_changelog_entry_frozen_on_duplicate_append() {
+    // Round 1349 — the key is derived from the body, so appending the same body
+    // again is appending the same entry, and the frozen ledger refuses it.
     let tmp = TempDir::new().unwrap();
     let sidecar = tmp.path().join("workspace.atomic.json");
     let mut store = AtomicStore::new();
-
-    append_changelog_entry(
-        &mut store,
-        &sidecar,
-        ChangelogEntryDraft {
-            entry_id: "Round 162",
-            decision_summary: Some("first"),
-            changes_bullets: &["change A".into()],
-            verification_bullets: &["verify A".into()],
-            impact_refs: &[],
-            carry_forward_bullets: &[],
-            population_census: &[],
-            verification_runs: &[],
-        },
-        "Round ",
-    )
-    .unwrap();
-
-    let result = append_changelog_entry(
-        &mut store,
-        &sidecar,
-        ChangelogEntryDraft {
-            entry_id: "Round 162",
-            decision_summary: Some("attempted overwrite"),
-            changes_bullets: &[],
-            verification_bullets: &[],
-            impact_refs: &[],
-            carry_forward_bullets: &[],
-            population_census: &[],
-            verification_runs: &[],
-        },
-        "Round ",
-    );
+    let draft = ChangelogEntryDraft {
+        decision_summary: Some("first"),
+        changes_bullets: &["change A".into()],
+        verification_bullets: &["verify A".into()],
+        impact_refs: &[],
+        carry_forward_bullets: &[],
+        population_census: &[],
+        verification_runs: &[],
+    };
+    append_changelog_entry(&mut store, &sidecar, draft).unwrap();
+    let result = append_changelog_entry(&mut store, &sidecar, draft);
     assert!(
         result.is_err(),
-        "second append to same entry_id must fail (T2 frozen ledger)"
+        "a second append of the same body must fail (T2 frozen ledger)"
     );
 }

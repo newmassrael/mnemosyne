@@ -192,7 +192,10 @@ changelog via `mnemosyne-cli query` first (Round 127 dogfood proof carries).
 ## Mutate API enforcement (Round 127 carry)
 
 All spec mutation routes through `mnemosyne-cli` mutate API:
-- `append-changelog-entry` (add a Round N entry, atomic)
+- `append-changelog-entry` (add an entry, atomic; keyed by a derived content
+ id and pending until `sequence-changelog-entries` stamps its round —
+ Round 1349. This repository has no queue: the committer sequences an entry
+ before the commit that adds it)
 - `set-section-intent` / `set-section-rationale` / etc. (atomic Section
  primitives)
 - `add-section` / `add-cross-ref` (legacy markdown surgical insert,

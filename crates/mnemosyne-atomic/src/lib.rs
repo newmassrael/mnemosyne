@@ -33,6 +33,11 @@
 pub mod generations;
 mod ledger_layout;
 pub use ledger_layout::{splice_ledger_segments_from, LedgerLayout, LedgerSegment};
+pub mod ledger_seq;
+pub use ledger_seq::{
+    derive_entry_id, filed_round, ledger_sequence_report, sequence_changelog_entries,
+    LedgerPosition, LedgerSequenceReport, SequenceReceipt, SequencedEntry,
+};
 pub mod project;
 pub mod redact;
 pub use generations::{crossed_by, crossing_note, Cost, Generation, CURRENT_SCHEMA_VERSION};
@@ -717,6 +722,14 @@ pub struct VerificationRun {
     into = "ledger_layout::ChangelogEntryOnDisk"
 )]
 pub struct AtomicChangelogEntry {
+    /// Round 1349 — the round this entry is filed under: its place in the ledger's
+    /// order, which `Round <seq>` cites. NOT part of the body. The body is frozen at
+    /// commit; this is written once, when the entry lands, by the sequencer
+    /// ([`ledger_seq::sequence_changelog_entries`]), and never again. `None` while the
+    /// entry is pending (keyed by its content id, not yet landed) and on a legacy
+    /// sub-round label, whose own key is its citation ([`ledger_seq::LedgerPosition`]).
+    pub seq: Option<u64>,
+
     /// Audit half — 1 sentence headline. Frozen after first commit (T2 scope).
     pub decision_summary: Option<String>,
     pub changes_bullets: Vec<String>,
@@ -2190,8 +2203,11 @@ impl AtomicStore {
 /// ValidationContext.
 impl mnemosyne_core::AtomicStoreView for AtomicStore {
     fn snapshot(&self) -> mnemosyne_core::AtomicSnapshot {
-        let changelog_entry_ids: std::collections::BTreeSet<String> =
-            self.changelog_entries.keys().cloned().collect();
+        let changelog_entries: BTreeMap<String, Option<u64>> = self
+            .changelog_entries
+            .iter()
+            .map(|(id, e)| (id.clone(), e.seq))
+            .collect();
 
         let section_ids_with_implied_parents = self.atomic_section_id_set();
 
@@ -2230,7 +2246,7 @@ impl mnemosyne_core::AtomicStoreView for AtomicStore {
             .collect();
 
         mnemosyne_core::AtomicSnapshot {
-            changelog_entry_ids,
+            changelog_entries,
             section_ids_with_implied_parents,
             sections,
             inventory,
@@ -4625,9 +4641,10 @@ fn validate_binding_symbol(raw: &str) -> Result<String, AtomicMutateError> {
 // ChangelogEntry atomic mutate primitive.
 // ============================================================================
 
-/// Audit-half fields for a new changelog entry. Bundles the five
-/// `AtomicChangelogEntry` audit fields + `entry_id` so the append
-/// primitive takes one named struct instead of 8 positional args.
+/// Audit-half fields for a new changelog entry. Bundles the
+/// `AtomicChangelogEntry` audit fields so the append primitive takes one named
+/// struct instead of seven positional args. It names no id: the primitive derives
+/// the entry's content id from these fields (Round 1349).
 ///
 /// Named fields close a latent bug class: `changes_bullets`,
 /// `verification_bullets`, `impact_refs`, and `carry_forward_bullets` are
@@ -4635,8 +4652,6 @@ fn validate_binding_symbol(raw: &str) -> Result<String, AtomicMutateError> {
 /// fields borrow; [`append_changelog_entry`] clones into the store.
 #[derive(Debug, Clone, Copy)]
 pub struct ChangelogEntryDraft<'a> {
-    /// Strictly-monotonic entry id (e.g. `"Round 316"`).
-    pub entry_id: &'a str,
     /// One-sentence headline. Required (Round 298 silent-accept gate).
     pub decision_summary: Option<&'a str>,
     /// What concretely changed. ≥ 1 non-blank bullet required.
@@ -4660,22 +4675,25 @@ pub struct ChangelogEntryDraft<'a> {
 /// `append_changelog_entry` primitive — atomic-aware changelog append.
 ///
 /// Frozen ledger semantics: once committed,
-/// existing fields cannot be modified or removed (T2 jaccard); subsequent
-/// mutations to the same `entry_id` are rejected via FrozenLedger error.
+/// existing fields cannot be modified or removed (T2 jaccard); an append whose
+/// body is already in the store is rejected via FrozenLedger error.
 ///
-/// `entry_id_prefix` is the workspace's configured
-/// `schema.entry_id_prefix`. A non-empty prefix gates the append:
-/// `entry_id` must start with it. An empty prefix disables the gate
-/// (generic-preset semantics — numeric entry_id capture is off there
-/// too). Round 424.
+/// ROUND 1349 — THE ENTRY'S KEY IS DERIVED, AND IT CARRIES NO NUMBER. The key is
+/// the content id [`ledger_seq::derive_entry_id`] computes from the audit half,
+/// returned as the receipt's `target_id`; the entry is PENDING until a sequencer
+/// stamps its `seq` ([`ledger_seq::sequence_changelog_entries`]), which is the
+/// round `Round <seq>` cites. That retires two gates that guarded a
+/// caller-supplied key: Round 424's prefix conformance (there is no supplied key
+/// to conform) and Round 976's demand for digits after the prefix. Round 976's
+/// reason — every count inside an entry is dated by the round it is filed under
+/// — is now held by the seq, which only the sequencer writes and nothing
+/// rewrites.
 pub fn append_changelog_entry(
     store: &mut AtomicStore,
     sidecar_path: &Path,
     draft: ChangelogEntryDraft<'_>,
-    entry_id_prefix: &str,
 ) -> Result<AtomicMutateReceipt, AtomicMutateError> {
     let ChangelogEntryDraft {
-        entry_id,
         decision_summary,
         changes_bullets,
         verification_bullets,
@@ -4684,58 +4702,8 @@ pub fn append_changelog_entry(
         population_census,
         verification_runs,
     } = draft;
-    if entry_id.trim().is_empty() {
-        return Err(AtomicMutateError::Validation(
-            "entry_id blank (Round 298 silent-accept gate)".to_string(),
-        ));
-    }
-    if store.changelog_entries.contains_key(entry_id) {
-        return Err(AtomicMutateError::FrozenLedger(format!(
-            "entry_id `{}` already exists in atomic store; mutations to existing \
-  entries are forbidden (Round 161 §41 frozen ledger)",
-            entry_id
-        )));
-    }
-    // Round 424 — entry_id_prefix conformance gate at the primitive
-    // boundary (the same shared CLI / MCP enforcement surface as the
-    // Round 298 gates). Runs after the FrozenLedger duplicate check so
-    // frozen reject wins; existing non-conforming entries stay frozen
-    // history, only NEW appends are gated.
-    if !entry_id_prefix.is_empty() && !entry_id.starts_with(entry_id_prefix) {
-        return Err(AtomicMutateError::Validation(format!(
-            "entry_id `{}` does not start with configured schema.entry_id_prefix \
-  `{}` (Round 424 conformance gate; set entry_id_prefix = \"\" to disable)",
-            entry_id, entry_id_prefix
-        )));
-    }
-    // Round 976 — the prefix gate stops one character short of the thing the
-    // ledger's prose rests on. Round 970 banned UNDATED counts from the
-    // shipping contract ("date it or drop it") and left the ledger unmeasured.
-    // The ledger does not need that ban, and the reason is structural rather
-    // than a matter of taste: an entry is filed under its own round, so every
-    // count inside it is already pinned to the moment it was taken. That
-    // property is worth exactly as much as the pin is guaranteed — and the
-    // R424 gate only requires the prefix, so `Round misc` would have landed a
-    // ledger row in which no count is dated by anything. A configured prefix
-    // therefore has to be followed by the digits the parser captures — the
-    // `<entry_id_prefix><number>` scheme `mnemosyne.toml` documents, and the
-    // same shape `project::parse_round_number` resolves.
-    if !entry_id_prefix.is_empty() {
-        let rest = &entry_id[entry_id_prefix.len()..];
-        if !rest.starts_with(|c: char| c.is_ascii_digit()) {
-            return Err(AtomicMutateError::Validation(format!(
-                "entry_id `{}` carries no round number after the configured \
-  schema.entry_id_prefix `{}` (Round 976 pin gate). The ledger is append-only, \
-  so an entry's own id is the ONLY date every count in its prose gets; an id \
-  with no number leaves them all undated and unrepairable.",
-                entry_id, entry_id_prefix
-            )));
-        }
-    }
-    // Round 298 — required-field gate at the primitive boundary so CLI / MCC
-    // / future wires share the same enforcement surface. Frozen-ledger reject
-    // wins over field validation (existing FrozenLedger test passes empty
-    // body intentionally).
+    // Round 298 — required-field gate at the primitive boundary so CLI / MCP
+    // / future wires share the same enforcement surface.
     check_changelog_entry_required(
         decision_summary,
         changes_bullets,
@@ -4760,13 +4728,22 @@ pub fn append_changelog_entry(
         ..Default::default()
     };
     entry.clone_audit_into_publishable();
-    store.changelog_entries.insert(entry_id.to_string(), entry);
+    let entry_id = ledger_seq::derive_entry_id(&entry);
+    if store.changelog_entries.contains_key(&entry_id) {
+        return Err(AtomicMutateError::FrozenLedger(format!(
+            "an entry with this exact body is already in the atomic store as `{}`; \
+             the ledger is append-only and an identical append is the same entry \
+             (Round 161 §41 frozen ledger)",
+            entry_id
+        )));
+    }
+    store.changelog_entries.insert(entry_id.clone(), entry);
     save_with_receipt(
         store,
         sidecar_path,
         "append_changelog_entry",
         "changelog_entry",
-        entry_id,
+        &entry_id,
     )
 }
 
@@ -12573,45 +12550,34 @@ mod tests {
 
     #[test]
     fn changelog_entry_frozen_after_append() {
+        // Round 1349 — the key is derived from the body, so the same body
+        // appended again IS the same entry, and the ledger refuses it.
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join(".atomic/workspace.atomic.json");
         let mut store = AtomicStore::new();
-        append_changelog_entry(
-            &mut store,
-            &path,
-            ChangelogEntryDraft {
-                entry_id: "Round 162",
-                decision_summary: Some("test summary"),
-                changes_bullets: &["change 1".into()],
-                verification_bullets: &["verify 1".into()],
-                impact_refs: &["43".into()],
-                carry_forward_bullets: &["carry 1".into()],
-                population_census: &[],
-                verification_runs: &[],
-            },
-            "Round ",
-        )
-        .unwrap();
-        let err = append_changelog_entry(
-            &mut store,
-            &path,
-            ChangelogEntryDraft {
-                entry_id: "Round 162",
-                decision_summary: Some("attempted overwrite"),
-                changes_bullets: &[],
-                verification_bullets: &[],
-                impact_refs: &[],
-                carry_forward_bullets: &[],
-                population_census: &[],
-                verification_runs: &[],
-            },
-            "Round ",
-        )
-        .unwrap_err();
+        let draft = ChangelogEntryDraft {
+            decision_summary: Some("test summary"),
+            changes_bullets: &["change 1".into()],
+            verification_bullets: &["verify 1".into()],
+            impact_refs: &["43".into()],
+            carry_forward_bullets: &["carry 1".into()],
+            population_census: &[],
+            verification_runs: &[],
+        };
+        let first = append_changelog_entry(&mut store, &path, draft).unwrap();
+        assert!(
+            first.target_id.starts_with(ledger_seq::CONTENT_ID_PREFIX),
+            "{}",
+            first.target_id
+        );
+        let err = append_changelog_entry(&mut store, &path, draft).unwrap_err();
         match err {
-            AtomicMutateError::FrozenLedger(_) => {}
+            AtomicMutateError::FrozenLedger(msg) => {
+                assert!(msg.contains(&first.target_id), "{msg}")
+            }
             other => panic!("expected FrozenLedger, got {:?}", other),
         }
+        assert_eq!(store.changelog_entries.len(), 1);
     }
 
     #[test]
@@ -13342,11 +13308,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join(".atomic/workspace.atomic.json");
         let mut store = AtomicStore::new();
-        append_changelog_entry(
+        let id = append_changelog_entry(
             &mut store,
             &path,
             ChangelogEntryDraft {
-                entry_id: "Round 999",
                 decision_summary: Some("appended summary"),
                 changes_bullets: &["appended change".into()],
                 verification_bullets: &["appended verify".into()],
@@ -13355,10 +13320,10 @@ mod tests {
                 population_census: &[],
                 verification_runs: &[],
             },
-            "Round ",
         )
-        .unwrap();
-        let entry = store.changelog_entries.get("Round 999").unwrap();
+        .unwrap()
+        .target_id;
+        let entry = store.changelog_entries.get(&id).unwrap();
         assert!(entry.publishable_matches_audit());
         assert_eq!(
             entry.publishable_decision_summary.as_deref(),
@@ -13368,23 +13333,20 @@ mod tests {
 
     // ============ Round 298 silent-accept gate ============
     //
-    // The 6 tests below pin the primitive-boundary guard added in R298:
-    // entry-id alone with an all-empty body must be rejected so neither CLI
-    // (`mnemosyne-cli append-changelog-entry --entry-id X` with no other
-    // flags) nor a future MCP wire can land a record-less ChangelogEntry into
-    // the frozen ledger. FrozenLedger still wins over Validation (existing
-    // frozen-after-append test calls with all-empty body intentionally).
+    // The tests below pin the primitive-boundary guard added in R298: an
+    // all-empty body must be rejected so neither CLI nor MCP can land a
+    // record-less ChangelogEntry into the frozen ledger. (The R298 blank-id
+    // half retired with caller-supplied ids in Round 1349: the primitive
+    // derives the id, so there is no id to leave blank.)
 
     fn append_with_empty_body(
         store: &mut AtomicStore,
         path: &Path,
-        entry_id: &str,
     ) -> Result<AtomicMutateReceipt, AtomicMutateError> {
         append_changelog_entry(
             store,
             path,
             ChangelogEntryDraft {
-                entry_id,
                 decision_summary: None,
                 changes_bullets: &[],
                 verification_bullets: &[],
@@ -13393,23 +13355,7 @@ mod tests {
                 population_census: &[],
                 verification_runs: &[],
             },
-            "Round ",
         )
-    }
-
-    #[test]
-    fn r298_blank_entry_id_rejected() {
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join(".atomic/workspace.atomic.json");
-        let mut store = AtomicStore::new();
-        let err = append_with_empty_body(&mut store, &path, "   ").unwrap_err();
-        match err {
-            AtomicMutateError::Validation(msg) => {
-                assert!(msg.contains("entry_id"), "msg={}", msg);
-                assert!(msg.contains("Round 298"), "msg={}", msg);
-            }
-            other => panic!("expected Validation, got {:?}", other),
-        }
     }
 
     #[test]
@@ -13417,7 +13363,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join(".atomic/workspace.atomic.json");
         let mut store = AtomicStore::new();
-        let err = append_with_empty_body(&mut store, &path, "Round 999").unwrap_err();
+        let err = append_with_empty_body(&mut store, &path).unwrap_err();
         match err {
             AtomicMutateError::Validation(msg) => {
                 assert!(msg.contains("decision_summary"), "msg={}", msg);
@@ -13435,7 +13381,6 @@ mod tests {
             &mut store,
             &path,
             ChangelogEntryDraft {
-                entry_id: "Round 999",
                 decision_summary: Some("decision"),
                 changes_bullets: &[],
                 verification_bullets: &["verify".into()],
@@ -13444,7 +13389,6 @@ mod tests {
                 population_census: &[],
                 verification_runs: &[],
             },
-            "Round ",
         )
         .unwrap_err();
         match err {
@@ -13464,7 +13408,6 @@ mod tests {
             &mut store,
             &path,
             ChangelogEntryDraft {
-                entry_id: "Round 999",
                 decision_summary: Some("decision"),
                 changes_bullets: &["change".into()],
                 verification_bullets: &[],
@@ -13473,7 +13416,6 @@ mod tests {
                 population_census: &[],
                 verification_runs: &[],
             },
-            "Round ",
         )
         .unwrap_err();
         match err {
@@ -13493,7 +13435,6 @@ mod tests {
             &mut store,
             &path,
             ChangelogEntryDraft {
-                entry_id: "Round 999",
                 decision_summary: Some("decision"),
                 changes_bullets: &["valid".into(), "   ".into()],
                 verification_bullets: &["verify".into()],
@@ -13502,7 +13443,6 @@ mod tests {
                 population_census: &[],
                 verification_runs: &[],
             },
-            "Round ",
         )
         .unwrap_err();
         match err {
@@ -13525,7 +13465,6 @@ mod tests {
             &mut store,
             &path,
             ChangelogEntryDraft {
-                entry_id: "Round 999",
                 decision_summary: Some("decision"),
                 changes_bullets: &["change".into()],
                 verification_bullets: &["verify".into()],
@@ -13534,7 +13473,6 @@ mod tests {
                 population_census: &[],
                 verification_runs: &[],
             },
-            "Round ",
         )
         .unwrap_err();
         match err {
@@ -13542,172 +13480,6 @@ mod tests {
                 assert!(msg.contains("impact_refs[0]"), "msg={}", msg);
             }
             other => panic!("expected Validation, got {:?}", other),
-        }
-    }
-
-    // ============ Round 424 entry_id_prefix conformance gate ============
-    //
-    // The 4 tests below pin the append-time prefix gate: a workspace with a
-    // non-empty `schema.entry_id_prefix` rejects entry ids that do not start
-    // with it (the canonical miss is an accidental bare `test` append during
-    // an error bisection). Empty prefix = gate disabled (generic preset);
-    // FrozenLedger still wins so pre-gate non-conforming entries stay frozen
-    // history rather than re-classifying as Validation rejects.
-
-    fn append_minimal(
-        store: &mut AtomicStore,
-        path: &Path,
-        entry_id: &str,
-        entry_id_prefix: &str,
-    ) -> Result<AtomicMutateReceipt, AtomicMutateError> {
-        append_changelog_entry(
-            store,
-            path,
-            ChangelogEntryDraft {
-                entry_id,
-                decision_summary: Some("decision"),
-                changes_bullets: &["change".into()],
-                verification_bullets: &["verify".into()],
-                impact_refs: &[],
-                carry_forward_bullets: &[],
-                population_census: &[],
-                verification_runs: &[],
-            },
-            entry_id_prefix,
-        )
-    }
-
-    #[test]
-    fn r424_nonconforming_entry_id_rejected() {
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join(".atomic/workspace.atomic.json");
-        let mut store = AtomicStore::new();
-        let err = append_minimal(&mut store, &path, "test", "Round ").unwrap_err();
-        match err {
-            AtomicMutateError::Validation(msg) => {
-                assert!(msg.contains("entry_id_prefix"), "msg={}", msg);
-                assert!(msg.contains("`test`"), "msg={}", msg);
-            }
-            other => panic!("expected Validation, got {:?}", other),
-        }
-        assert!(store.changelog_entries.is_empty(), "reject must not insert");
-    }
-
-    #[test]
-    fn r424_conforming_entry_id_accepted() {
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join(".atomic/workspace.atomic.json");
-        let mut store = AtomicStore::new();
-        append_minimal(&mut store, &path, "Round 424", "Round ").unwrap();
-        assert!(store.changelog_entries.contains_key("Round 424"));
-    }
-
-    #[test]
-    fn r424_empty_prefix_disables_gate() {
-        // Generic preset: entry_id_prefix = "" means no numeric entry_id
-        // convention exists; the gate must not invent one.
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join(".atomic/workspace.atomic.json");
-        let mut store = AtomicStore::new();
-        append_minimal(&mut store, &path, "test", "").unwrap();
-        assert!(store.changelog_entries.contains_key("test"));
-    }
-
-    #[test]
-    fn r424_frozen_ledger_wins_over_prefix_gate() {
-        // A pre-gate non-conforming entry (seeded with the gate disabled)
-        // re-appended under an enforcing prefix must surface FrozenLedger,
-        // not Validation — the duplicate is the stronger fact.
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join(".atomic/workspace.atomic.json");
-        let mut store = AtomicStore::new();
-        append_minimal(&mut store, &path, "test", "").unwrap();
-        let err = append_minimal(&mut store, &path, "test", "Round ").unwrap_err();
-        match err {
-            AtomicMutateError::FrozenLedger(_) => {}
-            other => panic!("expected FrozenLedger, got {:?}", other),
-        }
-    }
-
-    // ============ Round 976 entry_id round-pin gate ============
-    //
-    // The prefix gate above accepts `Round misc`, which is a ledger row whose
-    // prose carries no date at all. That matters because of what the ledger
-    // does NOT need: Round 970 banned undated counts from the shipping
-    // contract, and Round 972 left open whether the same ban belongs on the
-    // ledger at append time. Measured over all 722 entries, the count half of
-    // that ban is discharged by the id and not by prose — an entry filed as
-    // `Round 934` dates every count it states — so the pin is the thing to
-    // enforce, and enforcing it is what lets the prose ban be dropped.
-
-    #[test]
-    fn r976_prefix_without_a_round_number_is_rejected() {
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join(".atomic/workspace.atomic.json");
-        let mut store = AtomicStore::new();
-        let err = append_minimal(&mut store, &path, "Round misc", "Round ").unwrap_err();
-        match err {
-            AtomicMutateError::Validation(msg) => {
-                assert!(msg.contains("no round number"), "msg={}", msg);
-                assert!(msg.contains("`Round misc`"), "msg={}", msg);
-            }
-            other => panic!("expected Validation, got {:?}", other),
-        }
-        assert!(store.changelog_entries.is_empty(), "reject must not insert");
-    }
-
-    #[test]
-    fn r976_both_recorded_entry_id_shapes_still_append() {
-        // The ledger holds two shapes — bare `Round 568` and titled
-        // `Round 293 — <title>`. The gate reads the digits the parser
-        // captures, so both keep landing; a gate that only accepted one of
-        // them would have closed the door on a quarter of the ledger's form.
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join(".atomic/workspace.atomic.json");
-        let mut store = AtomicStore::new();
-        append_minimal(&mut store, &path, "Round 568", "Round ").unwrap();
-        append_minimal(&mut store, &path, "Round 293 — a title", "Round ").unwrap();
-        assert!(store.changelog_entries.contains_key("Round 568"));
-        assert!(store.changelog_entries.contains_key("Round 293 — a title"));
-    }
-
-    #[test]
-    fn r976_empty_prefix_still_disables_the_gate() {
-        // A workspace with no entry-id convention has no pin to demand, and
-        // inventing one here would reject every generic-preset consumer.
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join(".atomic/workspace.atomic.json");
-        let mut store = AtomicStore::new();
-        append_minimal(&mut store, &path, "anything at all", "").unwrap();
-        assert!(store.changelog_entries.contains_key("anything at all"));
-    }
-
-    #[test]
-    fn r976_the_pin_the_gate_demands_is_the_one_the_projection_reads() {
-        // ONE RESOLVER: the gate must not invent a second answer to "does this
-        // id carry a round number". Every id the gate accepts under this
-        // workspace's prefix must parse for `project::parse_round_number`,
-        // which is what the changelog projection and the citation gate key on,
-        // and every id it rejects must not.
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join(".atomic/workspace.atomic.json");
-        for id in [
-            "Round 568",
-            "Round 293 — a title",
-            "Round misc",
-            "Round ",
-            "Round abc 12",
-        ] {
-            let mut store = AtomicStore::new();
-            let accepted = append_minimal(&mut store, &path, id, "Round ").is_ok();
-            let parses = crate::project::parse_round_number(id).is_some();
-            assert_eq!(
-                accepted, parses,
-                "`{}`: the append gate says {} and parse_round_number says {}, \
-                 so the store would hold an entry whose round the projection \
-                 cannot read (or refuse one it can)",
-                id, accepted, parses
-            );
         }
     }
 
@@ -15840,7 +15612,6 @@ mod tests {
             &mut store,
             &path,
             ChangelogEntryDraft {
-                entry_id: "Round 243",
                 decision_summary: Some("test"),
                 changes_bullets: &["change".into()],
                 verification_bullets: &["verify".into()],
@@ -15849,7 +15620,6 @@ mod tests {
                 population_census: &[],
                 verification_runs: &[],
             },
-            "Round ",
         )
         .unwrap();
         let id_set = store.atomic_section_id_set();
@@ -15858,23 +15628,21 @@ mod tests {
 
     // ============ Round 295 publishable setters ============
 
+    /// A fixture under a key the test names. The publishable setters act on an
+    /// entry already in the store, however it got there, and these tests name
+    /// it; an append would key it by its derived content id (Round 1349).
     fn seed_entry(store: &mut AtomicStore, path: &Path, entry_id: &str) {
-        append_changelog_entry(
-            store,
-            path,
-            ChangelogEntryDraft {
-                entry_id,
-                decision_summary: Some("audit summary"),
-                changes_bullets: &["audit change".into()],
-                verification_bullets: &["audit verify".into()],
-                impact_refs: &["43".into()],
-                carry_forward_bullets: &["audit carry".into()],
-                population_census: &[],
-                verification_runs: &[],
-            },
-            "Round ",
-        )
-        .unwrap();
+        let mut entry = AtomicChangelogEntry {
+            decision_summary: Some("audit summary".into()),
+            changes_bullets: vec!["audit change".into()],
+            verification_bullets: vec!["audit verify".into()],
+            impact_refs: vec!["43".into()],
+            carry_forward_bullets: vec!["audit carry".into()],
+            ..Default::default()
+        };
+        entry.clone_audit_into_publishable();
+        store.changelog_entries.insert(entry_id.to_string(), entry);
+        store.save(path).unwrap();
     }
 
     #[test]
@@ -16020,7 +15788,6 @@ mod tests {
             &mut store_a,
             &path_a,
             ChangelogEntryDraft {
-                entry_id: "Round 9001",
                 decision_summary: Some(&long_summary),
                 changes_bullets: &["c".into()],
                 verification_bullets: &["v".into()],
@@ -16029,7 +15796,6 @@ mod tests {
                 population_census: &[],
                 verification_runs: &[],
             },
-            "Round ",
         )
         .expect("append must accept arbitrary-length decision_summary");
 
@@ -16063,7 +15829,6 @@ mod tests {
             &mut store_a,
             &path_a,
             ChangelogEntryDraft {
-                entry_id: "Round 9002",
                 decision_summary: Some("audit summary"),
                 changes_bullets: &bullets,
                 verification_bullets: &bullets,
@@ -16075,7 +15840,6 @@ mod tests {
                 population_census: &[],
                 verification_runs: &[],
             },
-            "Round ",
         )
         .expect("append must accept long bullets across all bullet-family fields");
 
@@ -16127,7 +15891,6 @@ mod tests {
             store,
             path,
             ChangelogEntryDraft {
-                entry_id: "Round 9979",
                 decision_summary: Some("a round that states a census"),
                 changes_bullets: &bullets,
                 verification_bullets: &bullets,
@@ -16136,7 +15899,6 @@ mod tests {
                 population_census: census,
                 verification_runs: &[],
             },
-            "Round ",
         )
     }
 
@@ -16232,9 +15994,11 @@ mod tests {
         let path = tmp.path().join(".atomic/workspace.atomic.json");
         let mut store = AtomicStore::new();
         let rows = vec![one_axis()];
-        append_census_into(&mut store, &path, &rows).expect("append");
+        let id = append_census_into(&mut store, &path, &rows)
+            .expect("append")
+            .target_id;
 
-        let entry = store.changelog_entries.get("Round 9979").expect("entry");
+        let entry = store.changelog_entries.get(&id).expect("entry");
         assert_eq!(entry.population_census, rows);
         assert!(
             entry.publishable_matches_audit(),
@@ -16245,7 +16009,7 @@ mod tests {
         assert_eq!(
             reloaded
                 .changelog_entries
-                .get("Round 9979")
+                .get(&id)
                 .expect("entry survives the round trip")
                 .population_census,
             rows,
@@ -16285,7 +16049,6 @@ mod tests {
             store,
             path,
             ChangelogEntryDraft {
-                entry_id: "Round 9316",
                 decision_summary: Some("a round that files its verification"),
                 changes_bullets: &bullets,
                 verification_bullets: &bullets,
@@ -16294,7 +16057,6 @@ mod tests {
                 population_census: &[],
                 verification_runs: runs,
             },
-            "Round ",
         )
     }
 
@@ -16385,9 +16147,11 @@ mod tests {
         let path = tmp.path().join(".atomic/workspace.atomic.json");
         let mut store = AtomicStore::new();
         let rows = vec![one_run()];
-        append_runs_into(&mut store, &path, &rows).expect("append");
+        let id = append_runs_into(&mut store, &path, &rows)
+            .expect("append")
+            .target_id;
 
-        let entry = store.changelog_entries.get("Round 9316").expect("entry");
+        let entry = store.changelog_entries.get(&id).expect("entry");
         assert_eq!(entry.verification_runs, rows);
         assert!(
             entry.publishable_matches_audit(),
@@ -16398,7 +16162,7 @@ mod tests {
         assert_eq!(
             reloaded
                 .changelog_entries
-                .get("Round 9316")
+                .get(&id)
                 .expect("entry survives the round trip")
                 .verification_runs,
             rows,

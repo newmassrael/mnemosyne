@@ -349,8 +349,9 @@ The two are not the same:
 - Squash-merging collapses individual decision commits.
 - Cherry-picking re-orders decisions arbitrarily.
 
-The ChangelogEntry sequence is ordered by `entry_id` monotonicity and
-re-validated at every mutation. Stronger than git for the audit-trail
+The ChangelogEntry sequence is ordered by each entry's `seq`, stamped
+once when the entry lands and never rewritten, and re-validated at every
+mutation. Stronger than git for the audit-trail
 use case.
 
 ### Why typed primitives instead of LSP-style text edits

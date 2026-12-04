@@ -85,16 +85,22 @@ fn write_workspace(ws: &Path, declare_census: bool) {
 }
 
 fn write_prose(ws: &Path) {
-    fs::write(ws.join("decision.txt"), "a round that states a census\n").unwrap();
     fs::write(ws.join("changes.txt"), "- changed a thing\n").unwrap();
     fs::write(ws.join("verify.txt"), "- checked the thing\n").unwrap();
 }
 
-fn append(ws: &Path, entry: &str, extra: &[&str]) -> std::process::Output {
+/// Append one entry and give back the content id its receipt names (absent when
+/// the append was refused). The ledger keys an entry by an id derived from its
+/// body, so `label` goes into the decision prose: two appends with different
+/// labels are two entries, never one refused as already frozen.
+fn append(ws: &Path, label: &str, extra: &[&str]) -> (std::process::Output, Option<String>) {
+    fs::write(
+        ws.join("decision.txt"),
+        format!("a round that states a census: {label}\n"),
+    )
+    .unwrap();
     let mut args = vec![
         "append-changelog-entry",
-        "--entry-id",
-        entry,
         "--decision-file",
         "decision.txt",
         "--changes-file",
@@ -103,7 +109,31 @@ fn append(ws: &Path, entry: &str, extra: &[&str]) -> std::process::Output {
         "verify.txt",
     ];
     args.extend_from_slice(extra);
-    run(ws, &args)
+    let out = run(ws, &args);
+    let id = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("target_id: "))
+        .map(|id| id.trim().to_string());
+    (out, id)
+}
+
+/// The content id of an append that must have succeeded.
+fn landed(appended: (std::process::Output, Option<String>)) -> String {
+    let (out, id) = appended;
+    assert!(
+        out.status.success(),
+        "append failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    id.expect("a successful append names the entry it wrote")
+}
+
+/// Whether the store holds no changelog entry at all — what a refused append
+/// must leave behind, since a refusal prints no receipt to name an entry by.
+fn holds_no_entry(ws: &Path) -> bool {
+    read_store(ws)["changelog_entries"]
+        .as_object()
+        .is_some_and(serde_json::Map::is_empty)
 }
 
 /// THE NUMBERS IN THE LEDGER ARE THE REPORT'S, VERBATIM.
@@ -118,18 +148,13 @@ fn record_census_files_exactly_what_the_workspace_report_says() {
     write_workspace(ws, true);
     write_prose(ws);
 
-    let out = append(ws, "Round 979", &["--record-census"]);
-    assert!(
-        out.status.success(),
-        "append failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let id = landed(append(ws, "census", &["--record-census"]));
 
     let report: serde_json::Value = serde_json::from_str(&census_report()).unwrap();
     let expected = report.get("axes").unwrap();
     let store = read_store(ws);
     let recorded = store
-        .pointer("/changelog_entries/Round 979/population_census")
+        .pointer(&format!("/changelog_entries/{id}/population_census"))
         .expect("the entry records no census at all");
     assert_eq!(
         recorded, expected,
@@ -148,11 +173,11 @@ fn an_append_that_does_not_ask_records_no_census() {
     write_workspace(ws, true);
     write_prose(ws);
 
-    assert!(append(ws, "Round 979", &[]).status.success());
+    let id = landed(append(ws, "census", &[]));
     let store = read_store(ws);
     assert!(
         store
-            .pointer("/changelog_entries/Round 979/population_census")
+            .pointer(&format!("/changelog_entries/{id}/population_census"))
             .is_none(),
         "an append that never asked for a census still filed one"
     );
@@ -171,7 +196,7 @@ fn record_census_without_a_declared_report_refuses_to_append() {
     write_workspace(ws, false);
     write_prose(ws);
 
-    let out = append(ws, "Round 979", &["--record-census"]);
+    let (out, _) = append(ws, "census", &["--record-census"]);
     assert!(
         !out.status.success(),
         "an append asked to record a census the workspace does not keep succeeded"
@@ -182,9 +207,7 @@ fn record_census_without_a_declared_report_refuses_to_append() {
         "the refusal does not name the missing declaration: {said}"
     );
     assert!(
-        read_store(ws)
-            .pointer("/changelog_entries/Round 979")
-            .is_none(),
+        holds_no_entry(ws),
         "the entry landed anyway, so the ledger holds a round that failed to \
          record what it said it would"
     );
@@ -206,17 +229,12 @@ fn record_census_refuses_an_unreadable_report() {
         write_prose(ws);
         fs::write(ws.join("reports/population-census.json"), &bytes).unwrap();
 
-        let out = append(ws, "Round 979", &["--record-census"]);
+        let (out, _) = append(ws, "census", &["--record-census"]);
         assert!(
             !out.status.success(),
             "`{what}` was accepted as this workspace's recorded population"
         );
-        assert!(
-            read_store(ws)
-                .pointer("/changelog_entries/Round 979")
-                .is_none(),
-            "`{what}`: the entry landed anyway"
-        );
+        assert!(holds_no_entry(ws), "`{what}`: the entry landed anyway");
     }
 }
 
@@ -287,9 +305,7 @@ fn a_census_being_added_must_match_the_tree_and_a_committed_one_need_not() {
     commit_all(ws, "baseline");
 
     // Phase 1 — appended against the report as it stands: clean.
-    assert!(append(ws, "Round 979", &["--record-census"])
-        .status
-        .success());
+    let id = landed(append(ws, "census", &["--record-census"]));
     let out = run(ws, &["validate-workspace"]);
     assert!(
         out.status.success(),
@@ -310,7 +326,7 @@ fn a_census_being_added_must_match_the_tree_and_a_committed_one_need_not() {
          validate-workspace passed: {said}"
     );
     assert!(
-        said.contains("Round 979") && said.contains("transition rules"),
+        said.contains(&format!("{id}:")) && said.contains("transition rules"),
         "the rejection names neither the entry nor the axis: {said}"
     );
 
@@ -382,9 +398,7 @@ fn a_round_that_lands_a_disagreeing_report_is_caught_after_the_commit() {
     git(ws, &["init", "--quiet"]);
     commit_all(ws, "baseline");
 
-    assert!(append(ws, "Round 979", &["--record-census"])
-        .status
-        .success());
+    let id = landed(append(ws, "census", &["--record-census"]));
     move_a_count(ws);
     commit_all(ws, "the round, with the population moved after the append");
 
@@ -397,7 +411,7 @@ fn a_round_that_lands_a_disagreeing_report_is_caught_after_the_commit() {
          nothing said so: {said}"
     );
     assert!(
-        said.contains("Round 979") && said.contains("transition rules"),
+        said.contains(&format!("{id}:")) && said.contains("transition rules"),
         "the rejection names neither the entry nor the axis: {said}"
     );
 }
@@ -440,9 +454,7 @@ fn the_contemporaneity_check_names_what_it_could_see_in_every_state() {
     let tmp = TempDir::new().unwrap();
     write_workspace(tmp.path(), true);
     write_prose(tmp.path());
-    assert!(append(tmp.path(), "Round 979", &["--record-census"])
-        .status
-        .success());
+    landed(append(tmp.path(), "census", &["--record-census"]));
     said.push((
         "no git",
         census_line(&run(tmp.path(), &["validate-workspace"])),
@@ -455,9 +467,7 @@ fn the_contemporaneity_check_names_what_it_could_see_in_every_state() {
     write_prose(ws);
     git(ws, &["init", "--quiet"]);
     commit_all(ws, "baseline");
-    assert!(append(ws, "Round 979", &["--record-census"])
-        .status
-        .success());
+    landed(append(ws, "census", &["--record-census"]));
     let measured = census_line(&run(ws, &["validate-workspace"]));
     assert!(
         measured.contains("1 uncommitted") && measured.contains("2 row(s)"),

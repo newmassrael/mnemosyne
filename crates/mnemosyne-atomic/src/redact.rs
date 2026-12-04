@@ -518,7 +518,7 @@ pub(crate) fn format_ledger_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{append_changelog_entry, AtomicStore, ChangelogEntryDraft};
+    use crate::{append_changelog_entry, AtomicChangelogEntry, AtomicStore, ChangelogEntryDraft};
     use tempfile::TempDir;
 
     fn req_literal(pattern: &str, replacement: &str) -> RedactRequest {
@@ -535,23 +535,21 @@ mod tests {
         }
     }
 
+    /// A fixture under a key the test names (a redaction walks entries by key,
+    /// however they got into the store); an append would key it by its derived
+    /// content id (Round 1349).
     fn seed(store: &mut AtomicStore, path: &Path, entry_id: &str) {
-        append_changelog_entry(
-            store,
-            path,
-            ChangelogEntryDraft {
-                entry_id,
-                decision_summary: Some("XYZ123 leaked summary"),
-                changes_bullets: &["XYZ123 in changes".into(), "clean change".into()],
-                verification_bullets: &["XYZ123 in verify".into()],
-                impact_refs: &["43".into()],
-                carry_forward_bullets: &["XYZ123 in carry".into()],
-                population_census: &[],
-                verification_runs: &[],
-            },
-            "Round ",
-        )
-        .unwrap();
+        let mut entry = AtomicChangelogEntry {
+            decision_summary: Some("XYZ123 leaked summary".into()),
+            changes_bullets: vec!["XYZ123 in changes".into(), "clean change".into()],
+            verification_bullets: vec!["XYZ123 in verify".into()],
+            impact_refs: vec!["43".into()],
+            carry_forward_bullets: vec!["XYZ123 in carry".into()],
+            ..Default::default()
+        };
+        entry.clone_audit_into_publishable();
+        store.changelog_entries.insert(entry_id.to_string(), entry);
+        store.save(path).unwrap();
     }
 
     #[test]
@@ -641,11 +639,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join(".atomic/workspace.atomic.json");
         let mut store = AtomicStore::new();
-        append_changelog_entry(
+        let id = append_changelog_entry(
             &mut store,
             &path,
             ChangelogEntryDraft {
-                entry_id: "Round 999",
                 decision_summary: Some("EMAIL: foo@example.com leaked"),
                 changes_bullets: &["another foo@example.com cite".into()],
                 verification_bullets: &["v".into()],
@@ -654,15 +651,15 @@ mod tests {
                 population_census: &[],
                 verification_runs: &[],
             },
-            "Round ",
         )
-        .unwrap();
+        .unwrap()
+        .target_id;
         let mut req = req_literal(r"\b\w+@\w+\.\w+\b", "[EMAIL]");
         req.mode = RedactMode::Regex;
         req.case_insensitive = true;
         let report = redact_term(&mut store, &path, &req).unwrap();
         assert_eq!(report.hits.len(), 2);
-        let entry = store.changelog_entries.get("Round 999").unwrap();
+        let entry = store.changelog_entries.get(&id).unwrap();
         assert_eq!(
             entry.publishable_decision_summary.as_deref(),
             Some("EMAIL: [EMAIL] leaked")

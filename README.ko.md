@@ -327,8 +327,8 @@ Git 은 *파일* 변경을 추적한다. Frozen ledger 는 *결정* 변경을 �
 - Squash-merge 가 개별 결정 커밋을 합쳐 버린다.
 - Cherry-pick 이 결정 순서를 임의로 재배치한다.
 
-ChangelogEntry 시퀀스는 `entry_id` monotonicity 로 정렬되며, 매 mutation
-마다 다시 검증된다. Audit 용도에서 git 보다 강한 보장이다.
+ChangelogEntry 시퀀스는 항목이 착지할 때 한 번 찍히고 다시 쓰이지 않는
+`seq` 로 정렬되며, 매 mutation 마다 다시 검증된다. Audit 용도에서 git 보다 강한 보장이다.
 
 ### 왜 typed primitive 인가, LSP 식 텍스트 편집이 아니라
 

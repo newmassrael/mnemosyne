@@ -131,6 +131,11 @@ pub struct CrossRefView {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ChangelogEntryView {
     pub entry_id: String,
+    /// Round 1349 — the round this entry is filed under, which `Round <seq>`
+    /// cites. `None` while the entry is pending (keyed by its content id, not
+    /// yet landed) and on a legacy sub-round label, cited by its own key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
     pub parent_doc: String,
     pub parent_changelog_entry: Option<String>,
     pub frozen_at_transaction_time: i64,
@@ -303,30 +308,25 @@ pub struct ChangelogLedgerView {
     pub entries: Vec<ChangelogEntryView>,
 }
 
-/// `list_changelog` — the changelog ledger projected to views, in
-/// round-number order. `changelog_entries` is keyed by the prose entry_id
-/// (`Round <n><suffix> — …`) and the `BTreeMap` iterates lexicographically,
-/// which is NOT creation order — neither the numeric part (digits compare
-/// left-to-right) nor the alpha suffix (a base-26 column: `z` then `aa` then
-/// `ab` …, where lexicographic order wrongly puts `aa < lq < z`). So this
-/// sorts by [`round_order_key`]: numeric round, then the alpha suffix as a
-/// bijective base-26 column ordinal, then any sub-step tail — making the
-/// timeline chronological (ascending = oldest first; a viewer reverses
-/// client-side for newest-first). Entries whose key has no leading
-/// `Round <n>` sort last, then by key for stability. `limit` keeps only the
-/// LAST n entries (the newest — the session-load read; Round 470, pulled by
-/// the ledger's monotonic growth) while `total` stays the full count. Drives
-/// the Studio changelog timeline and any full-ledger read; the per-section
-/// view is [`changelog_entries_for_section`]. `citation_count` is `0` — it is
-/// a per-section relevance metric, not applicable to the whole-ledger
-/// projection.
+/// `list_changelog` — the changelog ledger projected to views, in the ledger's
+/// own order, oldest first. `changelog_entries` is keyed by entry id and the
+/// `BTreeMap` iterates lexicographically, which is NOT creation order: neither a
+/// content id (Round 1349) nor a legacy key's digits or base-26 sub-round suffix
+/// sort that way. So this sorts by [`mnemosyne_atomic::ledger_seq::order_key`] —
+/// the seq, or a legacy label's round and sub-round column, with pending entries
+/// (not yet sequenced) last. `limit` keeps only the LAST n entries (the newest —
+/// the session-load read; Round 470) while `total` stays the full count. Drives
+/// the Studio changelog timeline and any full-ledger read; the per-section view is
+/// [`changelog_entries_for_section`]. `citation_count` is `0` — it is a
+/// per-section relevance metric, not applicable to the whole-ledger projection.
 pub fn list_changelog(atomic_store: &AtomicStore, limit: Option<usize>) -> ChangelogLedgerView {
-    let mut entries: Vec<ChangelogEntryView> = atomic_store
-        .changelog_entries
-        .iter()
+    let mut ordered: Vec<(&String, &AtomicChangelogEntry)> =
+        atomic_store.changelog_entries.iter().collect();
+    ordered.sort_by_cached_key(|(id, e)| mnemosyne_atomic::ledger_seq::order_key(id, e));
+    let mut entries: Vec<ChangelogEntryView> = ordered
+        .into_iter()
         .map(|(entry_id, atomic)| build_entry_view(entry_id, atomic, 0))
         .collect();
-    entries.sort_by_key(|e| round_order_key(&e.entry_id));
     let total = entries.len();
     if let Some(n) = limit {
         if n < total {
@@ -334,61 +334,6 @@ pub fn list_changelog(atomic_store: &AtomicStore, limit: Option<usize>) -> Chang
         }
     }
     ChangelogLedgerView { total, entries }
-}
-
-/// Parse the leading `Round <n>` of a changelog entry_id into its round
-/// number. The single home for entry_id -> round parsing — used by
-/// [`list_changelog`]'s ordering and the CLI's ledger-round scan
-/// (`collect_ledger_round_numbers`), so the two cannot drift. `None` when
-/// the key does not open with `Round <digits>`.
-pub fn round_number(entry_id: &str) -> Option<u32> {
-    let rest = entry_id.strip_prefix("Round ")?;
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    rest[..end].parse::<u32>().ok()
-}
-
-/// Round 474 — total-order sort key for a changelog entry_id, fixing the
-/// round ordering for the bijective base-26 alpha suffix the round labels
-/// carry.
-/// `round_number` alone groups every `Round 311*` at the same numeric round,
-/// so a lexicographic tiebreak on the raw id wrongly orders `311aa < 311lq <
-/// 311z` — yet creation order is `311z` (column 26) then `311aa` (27) then
-/// `311lq` (329). Returns `(round_num, alpha_column, tail)`:
-///
-/// - `round_num` — the leading numeric round (`311`); non-`Round <n>` keys
-///   (e.g. the stray `test`) get `u32::MAX` so they sort last, matching the
-///   prior `unwrap_or(u32::MAX)` placement.
-/// - `alpha_column` — the leading lowercase-alpha run read as an Excel-column
-///   ordinal (`""`=0, `"a"`=1, `"z"`=26, `"aa"`=27, `"lq"`=329); empty suffix
-///   sorts before `"a"` so `Round 311 < Round 311a`.
-/// - `tail` — whatever follows the alpha run (a `.1` dotted sub-round, a `-pre`
-///   prep step, an `a1` enumerated sub-step), compared lexicographically. All
-///   `311az*` share column 52 and stay grouped before `311ba` (column 53).
-///
-/// This is the single home for entry_id ORDERING; [`round_number`] stays the
-/// single home for entry_id -> numeric round (its other caller, the CLI
-/// ledger-round scan, wants exactly the numeric part), so the two do not drift.
-pub fn round_order_key(entry_id: &str) -> (u32, u64, String) {
-    let Some(rest) = entry_id.strip_prefix("Round ") else {
-        return (u32::MAX, u64::MAX, entry_id.to_string());
-    };
-    let digit_end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    let Ok(round_num) = rest[..digit_end].parse::<u32>() else {
-        return (u32::MAX, u64::MAX, entry_id.to_string());
-    };
-    let after_num = &rest[digit_end..];
-    let alpha_end = after_num
-        .find(|c: char| !c.is_ascii_lowercase())
-        .unwrap_or(after_num.len());
-    let mut alpha_column: u64 = 0;
-    for byte in after_num[..alpha_end].bytes() {
-        alpha_column = alpha_column * 26 + u64::from(byte - b'a' + 1);
-    }
-    (round_num, alpha_column, after_num[alpha_end..].to_string())
 }
 
 /// `parent_doc` marker for changelog entry views — entries live in the atomic
@@ -419,6 +364,7 @@ fn build_entry_view(
 ) -> ChangelogEntryView {
     ChangelogEntryView {
         entry_id: entry_id.to_string(),
+        seq: atomic.seq,
         parent_doc: ATOMIC_ONLY_PARENT_DOC.to_string(),
         parent_changelog_entry: None,
         frozen_at_transaction_time: 0,
@@ -1471,22 +1417,6 @@ mod tests {
         assert_eq!(hits[0].target_kind, TermTargetKind::ChangelogEntry);
         assert_eq!(hits[0].field_path, "entry_id");
         assert_eq!(hits[0].line_context, "Round 466 — playthrough manuscript");
-    }
-
-    #[test]
-    fn round_order_key_reads_alpha_suffix_as_base26_column() {
-        // The cross-round bug this closes: lexicographic ties put 311aa < 311lq
-        // < 311z, but creation order is 311z (col 26) < 311aa (27) < 311lq (329).
-        assert!(round_order_key("Round 311z") < round_order_key("Round 311aa"));
-        assert!(round_order_key("Round 311aa") < round_order_key("Round 311lq"));
-        // empty suffix precedes the first column.
-        assert!(round_order_key("Round 311") < round_order_key("Round 311a"));
-        // an enumerated sub-step of `a` precedes the `aa` column.
-        assert!(round_order_key("Round 311a1") < round_order_key("Round 311aa"));
-        // a `-pre` sub-step stays grouped with its column, before the next one.
-        assert!(round_order_key("Round 311az-pre") < round_order_key("Round 311ba"));
-        // a non-`Round <n>` key (the stray `test`) sorts last.
-        assert!(round_order_key("Round 999zz") < round_order_key("test"));
     }
 
     #[test]

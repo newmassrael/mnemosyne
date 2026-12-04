@@ -129,10 +129,15 @@ cargo run -p mnemosyne-cli -- set-section-decision-status \
 
 # Append a structured changelog entry (atomic, audit-trail).
 cargo run -p mnemosyne-cli -- append-changelog-entry \
- --entry-id "Round 8" --decision-file ./round8-decision.txt \
+ --decision-file ./round8-decision.txt \
  --changes-file ./round8-changes.txt \
  --verification-file ./round8-verification.txt \
  --impact §3,§7 --carry-file ./round8-carry.txt
+
+# It is keyed by a content id (the receipt's target_id) and pending until
+# its round is stamped. A queue's integrator does this when it lands work;
+# without a queue, run it yourself.
+cargo run -p mnemosyne-cli -- sequence-changelog-entries --entry <target_id>
 ```
 
 Every mutate command emits a `MutateReceipt` with the primitive name,

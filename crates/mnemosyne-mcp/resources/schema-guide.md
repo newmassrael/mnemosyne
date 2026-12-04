@@ -37,7 +37,7 @@ model and GENERATED.md were removed).
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `changelog_titles` | list of strings | `["Changelog"]` | heading titles that open a `## Changelog` block |
-| `entry_id_prefix` | string | `"Round "` | prefix that opens a ChangelogEntry top bullet |
+| `entry_id_prefix` | string | `"Round "` | prefix that opens a ChangelogEntry top bullet; `{prefix}{seq}` cites a ledger entry by its round (Round 1349) |
 
 Common prefix presets:
 
