@@ -3,11 +3,14 @@
 //! structured report. The CLI bin pretty-prints, the MCP server
 //! serializes to JSON.
 
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use anyhow::Context;
-use mnemosyne_config::OrphanKind;
+use mnemosyne_atomic::AtomicStore;
+use mnemosyne_config::{LoadedConfig, OrphanKind};
 use mnemosyne_style::{
     check_style_atomic, default_ruleset_with_config, StyleSeverity, StyleViolation,
 };
@@ -118,13 +121,24 @@ pub struct OrphanRef {
 /// ledger entry, T3 reject).
 pub fn validate_workspace(workspace_root: &Path) -> Result<ValidateWorkspaceReport, OpError> {
     let (loaded, atomic_store) = load_workspace(workspace_root).map_err(OpError::from)?;
+    validate_loaded_workspace(workspace_root, &loaded, &atomic_store)
+}
 
+/// [`validate_workspace`] over the config and store its caller already loaded
+/// (with [`load_workspace`]), so a caller that reads the store for more than the
+/// report — the CLI prints three more surfaces off it — reads the file once and
+/// every surface is about the same bytes.
+pub fn validate_loaded_workspace(
+    workspace_root: &Path,
+    loaded: &LoadedConfig,
+    atomic_store: &AtomicStore,
+) -> Result<ValidateWorkspaceReport, OpError> {
     // Store-direct cross-ref orphan scan: free-prose §N references resolved
     // against the store (the SSOT). Orphan-ledger keys carry a stable
     // "atomic-store" doc label.
     let orphan_doc_label = "atomic-store".to_string();
     let mut actual_orphan_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
-    for (from_section, to_target) in scan_store_prose_cross_ref_orphans(&atomic_store) {
+    for (from_section, to_target) in scan_store_prose_cross_ref_orphans(atomic_store) {
         actual_orphan_keys.insert((orphan_doc_label.clone(), from_section, to_target));
     }
 
@@ -176,7 +190,7 @@ pub fn validate_workspace(workspace_root: &Path) -> Result<ValidateWorkspaceRepo
     // Store-direct style: iterate the atomic store (the SSOT). Violations
     // carry a stable "atomic-store" doc label.
     let style_violations: Vec<StyleViolation> =
-        check_style_atomic("atomic-store", &atomic_store, &ruleset);
+        check_style_atomic("atomic-store", atomic_store, &ruleset);
     let terminology_violations: Vec<&StyleViolation> = style_violations
         .iter()
         .filter(|v| v.rule_id == "terminology_consistency")
@@ -198,9 +212,7 @@ pub fn validate_workspace(workspace_root: &Path) -> Result<ValidateWorkspaceRepo
 
     // Atomic store ledger.
     let id_set = atomic_store.atomic_section_id_set();
-    let atomic = validate_atomic_store(workspace_root, &id_set)
-        .with_context(|| "validate_atomic_store")
-        .map_err(|e| OpError::Other(format!("{:#}", e)))?;
+    let atomic = validate_atomic_store(atomic_store, &id_set);
     let atomic_entry_actual: BTreeSet<(String, String)> =
         atomic.orphan_entry_refs.iter().cloned().collect();
     let atomic_section_actual: BTreeSet<(String, String)> =
@@ -248,7 +260,7 @@ pub fn validate_workspace(workspace_root: &Path) -> Result<ValidateWorkspaceRepo
     // validate-workspace runs the same check, so the MCP wire must too
     // (R318 closed the gap where ops omitted it).
     let supersede_violations: Vec<String> =
-        mnemosyne_validate::atomic_section_supersede_state_reject(&atomic_store)
+        mnemosyne_validate::atomic_section_supersede_state_reject(atomic_store)
             .into_iter()
             .map(|e| {
                 let ValidationError::SupersedeMissingRef { section_id, .. } = e;
@@ -291,7 +303,7 @@ pub fn validate_workspace(workspace_root: &Path) -> Result<ValidateWorkspaceRepo
     // half-migrated or out-of-band-edited store fails the gate a map adopter
     // actually runs. The SAME detector as the boundary, so the two enforce one
     // set (the R675 half-enforced-invariant rule, now over the whole registry).
-    let registry_violations = mnemosyne_atomic::store_registry_violations(&atomic_store);
+    let registry_violations = mnemosyne_atomic::store_registry_violations(atomic_store);
 
     // Citation-gate COVERAGE (Round 783): every Rust source is either scanned or
     // declared out. Round 777 derived the scan set inside `crates/`, which left
@@ -511,7 +523,10 @@ pub fn validate_workspace(workspace_root: &Path) -> Result<ValidateWorkspaceRepo
 
     // Round 979 — a census an UNCOMMITTED entry records must be what the
     // workspace's report says right now.
-    let (census_reach, census_stale) = census_contemporaneity(workspace_root, &atomic_store)?;
+    // One reader of the committed ledger for both axes that ask about it.
+    let committed = CommittedStores::default();
+    let (census_reach, census_stale) =
+        census_contemporaneity(workspace_root, atomic_store, &committed)?;
     if !census_stale.is_empty() {
         failure_reasons.push(format!(
             "{} uncommitted entry census row(s) disagree with the workspace's [census] report",
@@ -521,7 +536,7 @@ pub fn validate_workspace(workspace_root: &Path) -> Result<ValidateWorkspaceRepo
     // Round 1316 — an entry this commit is ADDING that claims a run in prose
     // must file that run as data.
     let (verification_record_reach, verification_unrecorded) =
-        verification_records(workspace_root, &atomic_store)?;
+        verification_records(workspace_root, atomic_store, &committed)?;
     if !verification_unrecorded.is_empty() {
         failure_reasons.push(format!(
             "{} uncommitted entry(ies) claim a verification run they do not file",
@@ -532,7 +547,7 @@ pub fn validate_workspace(workspace_root: &Path) -> Result<ValidateWorkspaceRepo
     // adopter who asked for the arrival check is right that "unchecked" must not
     // read as a pass, and the answer at zero population is to SAY the number
     // rather than to invent a refusal nobody can satisfy.
-    let inventory_axis_reach = InventoryAxisReach::of(&atomic_store);
+    let inventory_axis_reach = InventoryAxisReach::of(atomic_store);
     let failed = !failure_reasons.is_empty();
 
     Ok(ValidateWorkspaceReport {
@@ -790,6 +805,7 @@ pub enum EntryIdDating {
 fn census_contemporaneity(
     workspace_root: &Path,
     store: &mnemosyne_atomic::AtomicStore,
+    committed: &CommittedStores,
 ) -> Result<(CensusReach, Vec<String>), OpError> {
     if crate::workspace_census_report_path(workspace_root)?.is_none() {
         return Ok((CensusReach::NotDeclared, Vec::new()));
@@ -815,7 +831,7 @@ fn census_contemporaneity(
     let (Some(dir), Some(name)) = (sidecar.parent(), sidecar.file_name()) else {
         return undecidable("the atomic sidecar has no parent directory to ask git from");
     };
-    let already: BTreeSet<String> = match git_store_entries(dir, name, "HEAD") {
+    let already: BTreeSet<String> = match committed.entries(dir, name, "HEAD") {
         Ok(ids) => ids,
         Err(why) => return undecidable(&why),
     };
@@ -827,7 +843,7 @@ fn census_contemporaneity(
     // the report say when THIS entry landed" for an arbitrary entry is a pickaxe
     // walk over every revision of a multi-megabyte store, and a gate that costs
     // that gets turned off.
-    let previous: Option<BTreeSet<String>> = git_store_entries(dir, name, "HEAD~1").ok();
+    let previous: Option<BTreeSet<String>> = committed.entries(dir, name, "HEAD~1").ok();
     let head_report: Option<Vec<mnemosyne_atomic::PopulationCensus>> =
         git_census_report(workspace_root, "HEAD");
 
@@ -1017,6 +1033,7 @@ fn names_a_test_tally(bullet: &str) -> bool {
 fn verification_records(
     workspace_root: &Path,
     store: &mnemosyne_atomic::AtomicStore,
+    committed: &CommittedStores,
 ) -> Result<(VerificationRecordReach, Vec<String>), OpError> {
     // AND AN ENTRY THAT FILED A RECORD IS IN THE POPULATION WHATEVER ITS PROSE
     // SAYS (Round 1340). Filing one IS claiming one — the record carries the
@@ -1056,11 +1073,11 @@ fn verification_records(
     let (Some(dir), Some(name)) = (sidecar.parent(), sidecar.file_name()) else {
         return undecidable("the atomic sidecar has no parent directory to ask git from");
     };
-    let head = match git_store_view(dir, name, "HEAD") {
+    let head = match committed.view(dir, name, "HEAD") {
         Ok(head) => head,
         Err(why) => return undecidable(&why),
     };
-    let previous: Option<StoreView> = git_store_view(dir, name, "HEAD~1").ok();
+    let previous: Option<StoreView> = committed.view(dir, name, "HEAD~1").ok();
     let binds_the_tip = previous.as_ref().is_some_and(|p| p.adopted);
     if !head.adopted && !binds_the_tip {
         return not_adopted(total_claiming, recording);
@@ -1122,79 +1139,131 @@ struct StoreView {
     adopted: bool,
 }
 
-/// One file as `rev` committed it, by its path relative to `dir`.
-fn git_show(dir: &Path, rev: &str, relative: &str) -> Result<Vec<u8>, String> {
-    let out = mnemosyne_core::git_in(dir)
-        .args(["show", &format!("{rev}:./{relative}")])
-        .output()
-        .map_err(|_| "git is not runnable here".to_string())?;
-    if !out.status.success() {
-        return Err(format!(
-            "git has no committed `{relative}` at {rev} (outside a repository, or before \
-             the first commit)"
-        ));
-    }
-    Ok(out.stdout)
-}
-
-/// Round 1345 — the store `rev` committed, as the ONE ledger it is: the main file,
-/// with every segment it had sealed spliced in from the same revision.
+/// THE COMMITTED LEDGER, READ ONCE PER RUN.
 ///
-/// The three readers of a committed store (which entries a revision held, whether
-/// it had adopted the verification record, which entries the tip commit added)
-/// each read the main file alone, and a sealed store's main file holds only its
-/// open tail. Every sealed entry then read as not committed, so a frozen entry
-/// that claims a run in prose and files none (the 380 the record was measured on)
-/// would be judged as if this commit were adding it, and a ledger whose only
-/// recorded runs had been sealed would read as one that never adopted the record.
-/// A segment that cannot be read, or that disagrees with the sha256 the main file
-/// records, is not knowing, never a shorter ledger.
-fn git_committed_store(
-    dir: &Path,
-    name: &std::ffi::OsStr,
-    rev: &str,
-) -> Result<serde_json::Value, String> {
-    let main = git_show(dir, rev, &name.to_string_lossy())?;
-    let mut store: serde_json::Value = serde_json::from_slice(&main)
-        .map_err(|_| format!("the store committed at {rev} does not parse as JSON"))?;
-    mnemosyne_atomic::splice_ledger_segments_from(&mut store, |file| git_show(dir, rev, file))
-        .map_err(|e| format!("the ledger committed at {rev} cannot be read whole: {e}"))?;
-    Ok(store)
+/// Two axes ask what `HEAD` and `HEAD~1` committed: census contemporaneity
+/// (which entries each revision held) and verification records (the same, and
+/// whether any had adopted the record). Each asked git for every file of every
+/// revision afresh — on a sealed ledger of nine segments that was nineteen
+/// `git show`s per run, eight of them for segments byte-identical at both
+/// revisions, and six seconds of a 69-second validate. So a revision is spliced
+/// and parsed once whichever axis asks first, and a file is fetched by its git
+/// object id, which makes a blob two revisions share one inflation. The id is
+/// git's own content address, so nothing here decides that two files are the
+/// same: the segment's sha256 is still checked against the main file that lists
+/// it, every time it is spliced.
+#[derive(Default)]
+struct CommittedStores {
+    /// `(sidecar directory, sidecar name, revision)` -> the store it committed,
+    /// or why it has none.
+    revisions: RefCell<BTreeMap<(PathBuf, OsString, String), CommittedStore>>,
+    /// Git object id -> the blob's bytes.
+    blobs: RefCell<BTreeMap<String, Vec<u8>>>,
 }
 
-/// [`StoreView`] for `rev`, or why that revision has no readable store.
-fn git_store_view(dir: &Path, name: &std::ffi::OsStr, rev: &str) -> Result<StoreView, String> {
-    let store = git_committed_store(dir, name, rev)?;
-    let entries = store.get("changelog_entries").and_then(|v| v.as_object());
-    Ok(StoreView {
-        ids: entries
-            .map(|o| o.keys().cloned().collect())
-            .unwrap_or_default(),
-        // Read off the SERIALIZED shape rather than by deserializing the whole
-        // store: this runs on every validate, the file is megabytes, and the
-        // question is only whether the key is present and non-empty anywhere.
-        adopted: entries.is_some_and(|o| {
-            o.values().any(|e| {
-                e.get("verification_runs")
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|a| !a.is_empty())
+/// A revision's committed store, or why it has none.
+type CommittedStore = Result<Rc<serde_json::Value>, String>;
+
+impl CommittedStores {
+    /// One file as `rev` committed it, by its path relative to `dir`.
+    fn file(&self, dir: &Path, rev: &str, relative: &str) -> Result<Vec<u8>, String> {
+        let missing = || {
+            format!(
+                "git has no committed `{relative}` at {rev} (outside a repository, or before \
+                 the first commit)"
+            )
+        };
+        let out = mnemosyne_core::git_in(dir)
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{rev}:./{relative}"),
+            ])
+            .output()
+            .map_err(|_| "git is not runnable here".to_string())?;
+        if !out.status.success() {
+            return Err(missing());
+        }
+        let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if let Some(bytes) = self.blobs.borrow().get(&id) {
+            return Ok(bytes.clone());
+        }
+        let out = mnemosyne_core::git_in(dir)
+            .args(["cat-file", "blob", &id])
+            .output()
+            .map_err(|_| "git is not runnable here".to_string())?;
+        if !out.status.success() {
+            return Err(missing());
+        }
+        self.blobs.borrow_mut().insert(id, out.stdout.clone());
+        Ok(out.stdout)
+    }
+
+    /// Round 1345 — the store `rev` committed, as the ONE ledger it is: the main
+    /// file, with every segment it had sealed spliced in from the same revision.
+    ///
+    /// The three readers of a committed store (which entries a revision held,
+    /// whether it had adopted the verification record, which entries the tip
+    /// commit added) each read the main file alone, and a sealed store's main
+    /// file holds only its open tail. Every sealed entry then read as not
+    /// committed, so a frozen entry that claims a run in prose and files none
+    /// (the 380 the record was measured on) would be judged as if this commit
+    /// were adding it, and a ledger whose only recorded runs had been sealed
+    /// would read as one that never adopted the record. A segment that cannot be
+    /// read, or that disagrees with the sha256 the main file records, is not
+    /// knowing, never a shorter ledger.
+    fn store(&self, dir: &Path, name: &OsStr, rev: &str) -> CommittedStore {
+        let key = (dir.to_path_buf(), name.to_os_string(), rev.to_string());
+        if let Some(known) = self.revisions.borrow().get(&key) {
+            return known.clone();
+        }
+        let read = || -> CommittedStore {
+            let main = self.file(dir, rev, &name.to_string_lossy())?;
+            let mut store: serde_json::Value = serde_json::from_slice(&main)
+                .map_err(|_| format!("the store committed at {rev} does not parse as JSON"))?;
+            mnemosyne_atomic::splice_ledger_segments_from(&mut store, |file| {
+                self.file(dir, rev, file)
             })
-        }),
-    })
-}
+            .map_err(|e| format!("the ledger committed at {rev} cannot be read whole: {e}"))?;
+            Ok(Rc::new(store))
+        };
+        let store = read();
+        self.revisions.borrow_mut().insert(key, store.clone());
+        store
+    }
 
-/// The changelog entry ids a committed store holds at `rev`, or why that
-/// revision has no readable store (Round 982).
-fn git_store_entries(
-    dir: &Path,
-    name: &std::ffi::OsStr,
-    rev: &str,
-) -> Result<BTreeSet<String>, String> {
-    Ok(git_committed_store(dir, name, rev)?
-        .get("changelog_entries")
-        .and_then(|v| v.as_object())
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default())
+    /// [`StoreView`] for `rev`, or why that revision has no readable store.
+    fn view(&self, dir: &Path, name: &OsStr, rev: &str) -> Result<StoreView, String> {
+        let store = self.store(dir, name, rev)?;
+        let entries = store.get("changelog_entries").and_then(|v| v.as_object());
+        Ok(StoreView {
+            ids: entries
+                .map(|o| o.keys().cloned().collect())
+                .unwrap_or_default(),
+            // Read off the SERIALIZED shape rather than by deserializing the whole
+            // store: this runs on every validate, the file is megabytes, and the
+            // question is only whether the key is present and non-empty anywhere.
+            adopted: entries.is_some_and(|o| {
+                o.values().any(|e| {
+                    e.get("verification_runs")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty())
+                })
+            }),
+        })
+    }
+
+    /// The changelog entry ids a committed store holds at `rev`, or why that
+    /// revision has no readable store (Round 982).
+    fn entries(&self, dir: &Path, name: &OsStr, rev: &str) -> Result<BTreeSet<String>, String> {
+        Ok(self
+            .store(dir, name, rev)?
+            .get("changelog_entries")
+            .and_then(|v| v.as_object())
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default())
+    }
 }
 
 /// The census report as `rev` left it, or `None` when that revision has none

@@ -70,7 +70,8 @@
 //! the directions into one struct with sentinel fields — the shape
 //! differences are domain facts, not encoding accidents.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use mnemosyne_config::{
@@ -2077,7 +2078,17 @@ fn collect_files(p: &Path, out: &mut Vec<PathBuf>, is_root: bool) -> std::io::Re
     }
     for entry in std::fs::read_dir(p)? {
         let entry = entry?;
-        collect_files(&entry.path(), out, false)?;
+        let path = entry.path();
+        // The directory read already says what each entry is, so a plain file or
+        // directory costs no further stat — two per entry before, on a walk that
+        // covers the whole tree. A symlink, or a type the read could not give,
+        // takes the path above, which follows the link exactly as it always has.
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => out.push(path),
+            Ok(kind) if kind.is_dir() => collect_files(&path, out, false)?,
+            Ok(kind) if !kind.is_symlink() => {}
+            _ => collect_files(&path, out, false)?,
+        }
     }
     Ok(())
 }
@@ -2361,6 +2372,13 @@ pub fn extract_section_citations(
     external_prefixes_numeric: &[String],
     external_prefixes_bare: &[String],
 ) -> Vec<(usize, String)> {
+    // Every citation starts at the sigil, so text without one has none. Checked
+    // once for the whole text and again per line below: on a consumer tree of
+    // 22,929 files most lines hold no sigil, and walking their characters one by
+    // one was most of this function's cost.
+    if !content.contains('§') {
+        return Vec::new();
+    }
     let external_enabled =
         !external_prefixes_numeric.is_empty() || !external_prefixes_bare.is_empty();
     let mut out = Vec::new();
@@ -2370,6 +2388,12 @@ pub fn extract_section_citations(
     // the carry could legitimately fire.
     let mut prev_line = "";
     for (line_idx, line) in content.lines().enumerate() {
+        // Nothing below acts on a line without a sigil except to remember it as
+        // the previous line, and all of the state it would touch is line-local.
+        if !line.contains('§') {
+            prev_line = line;
+            continue;
+        }
         // — single-line backtick state. `` inside a code-span
         // is documentation example, not a citation. Toggled on each backtick
         // and reset at line end (multi-line fenced code spans are not
@@ -2401,7 +2425,18 @@ pub fn extract_section_citations(
             // cite's byte extent.
             let tail_start = i + c.len_utf8();
             let tail = &line[tail_start..];
-            let tail_chars: Vec<(usize, char)> = tail.char_indices().collect();
+            // The id ends at the first character outside its charset, and the
+            // loop below looks at most one character past the one it is on — so
+            // the tail is read up to and including that terminator and no
+            // further. Collecting the whole rest of the line here made a line of
+            // n cites cost n times its length.
+            let mut tail_chars: Vec<(usize, char)> = Vec::new();
+            for (j, t) in tail.char_indices() {
+                tail_chars.push((j, t));
+                if !is_section_id_char(t) {
+                    break;
+                }
+            }
             let mut last_byte = 0usize;
             for (idx, &(j, t)) in tail_chars.iter().enumerate() {
                 if t == '.' {
@@ -4159,6 +4194,10 @@ pub struct CitationAttribution<'a> {
     namespace: Option<&'a str>,
     comment_only: bool,
     origin: NumberingOriginAxis,
+    /// Every file this attribution has read, with what it found there (`None`
+    /// = unreadable). See [`Self::attribute_file`] for why a run reads a file
+    /// once.
+    read: RefCell<HashMap<PathBuf, Option<FileCitations>>>,
 }
 
 impl<'a> CitationAttribution<'a> {
@@ -4178,6 +4217,7 @@ impl<'a> CitationAttribution<'a> {
             namespace: config.section_namespace.as_deref(),
             comment_only: config.comment_only,
             origin,
+            read: RefCell::new(HashMap::new()),
         }
     }
 
@@ -4242,10 +4282,36 @@ impl<'a> CitationAttribution<'a> {
     /// `None` = the gate cannot read it either, so its citations were never
     /// coverage (the Round 854 rule, with the Round 860 correction that the
     /// question is `read_to_string` and not an extension guess).
+    ///
+    /// ONE READ PER FILE PER RUN. The attribution is built once per command and
+    /// handed to every axis that asks, and several of them ask about the same
+    /// files: `validate-workspace` attributes the gate's read set and its
+    /// excluded set for the exclusion-integrity axis and then the union of the
+    /// two again for the numbering-origin line, and the decay surface walks the
+    /// configured paths once per superseded section. Each of those used to read,
+    /// strip and scan the file afresh — measured on a consumer tree of 22,929
+    /// files, the second pass was 22 of the run's 69 seconds and found nothing
+    /// the first had not. So the answer is kept here, where the one-per-command
+    /// rule already lives, and every axis reads the same bytes: two reads of one
+    /// file could otherwise disagree mid-run, the window the store reader closed
+    /// for the same reason.
     #[must_use]
     pub fn attribute_file(&self, file: &Path) -> Option<FileCitations> {
+        if let Some(known) = self.read.borrow().get(file) {
+            return known.clone();
+        }
+        let attributed = self.read_and_attribute(file);
+        self.read
+            .borrow_mut()
+            .insert(file.to_path_buf(), attributed.clone());
+        attributed
+    }
+
+    fn read_and_attribute(&self, file: &Path) -> Option<FileCitations> {
         let raw = std::fs::read_to_string(file).ok()?;
-        let content = if self.comment_only {
+        // Stripping only blanks characters out — it never writes a `§` — so a
+        // file without the sigil cites nothing either way, and is not stripped.
+        let content = if self.comment_only && raw.contains('§') {
             strip_to_comments(&raw, comment_syntax_for(file))
         } else {
             raw
@@ -4327,6 +4393,48 @@ pub fn strip_to_comments(content: &str, syntax: CommentSyntax) -> String {
     }
 }
 
+// THE TWO STRIPPERS WORK ON BYTES, AND THE OUTPUT IS THE ONE A CHARACTER WALK
+// GIVES. Every byte either state machine reacts to — `/`, `*`, `"`, `'`, `\\`,
+// `#` — is ASCII, and in UTF-8 an ASCII byte is never part of a longer
+// character, so the machine can jump from one such byte to the next. Text it
+// keeps is copied as a slice; text it blanks becomes one space per CHARACTER
+// (not per byte), which is what the character walk wrote and what keeps a
+// column count from depending on the script a string was written in. The
+// character walk pushed every character of every file through `String::push`,
+// and on a consumer tree of 22,929 files it was half of what validate-workspace
+// spent.
+
+/// Byte length of the UTF-8 character that starts with `lead`.
+fn utf8_width(lead: u8) -> usize {
+    match lead {
+        0x00..=0x7f => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        _ => 4,
+    }
+}
+
+/// One space for every character in `text` (a byte that does not continue a
+/// character starts one), written a block at a time.
+fn push_blanks(out: &mut String, text: &[u8]) {
+    const BLANKS: &str = "                                                                ";
+    let mut chars = text.iter().filter(|&&b| (b & 0xc0) != 0x80).count();
+    while chars > 0 {
+        let n = chars.min(BLANKS.len());
+        out.push_str(&BLANKS[..n]);
+        chars -= n;
+    }
+}
+
+/// Where the next byte among `stops` is in `bytes[from..]`, as an index into
+/// `bytes`.
+fn next_stop(bytes: &[u8], from: usize, stops: &[u8]) -> Option<usize> {
+    bytes[from..]
+        .iter()
+        .position(|b| stops.contains(b))
+        .map(|k| from + k)
+}
+
 fn strip_slash(content: &str) -> String {
     let mut out = String::with_capacity(content.len());
     let mut in_block = false;
@@ -4334,57 +4442,68 @@ fn strip_slash(content: &str) -> String {
         if line_idx > 0 {
             out.push('\n');
         }
+        let bytes = line.as_bytes();
         let mut in_string = false;
-        let mut chars = line.char_indices().peekable();
-        while let Some((_, c)) = chars.next() {
+        let mut i = 0;
+        while i < bytes.len() {
             if in_block {
-                if c == '*' && chars.peek().map(|(_, n)| *n) == Some('/') {
-                    out.push('*');
-                    chars.next();
-                    out.push('/');
-                    in_block = false;
-                } else {
-                    out.push(c);
+                // Kept verbatim through the first `*/`, which closes it.
+                match line[i..].find("*/") {
+                    Some(k) => {
+                        out.push_str(&line[i..i + k + 2]);
+                        i += k + 2;
+                        in_block = false;
+                    }
+                    None => {
+                        out.push_str(&line[i..]);
+                        i = bytes.len();
+                    }
                 }
                 continue;
             }
             if in_string {
-                if c == '\\' {
-                    out.push(' ');
-                    if chars.next().is_some() {
+                let Some(at) = next_stop(bytes, i, b"\\\"") else {
+                    push_blanks(&mut out, &bytes[i..]);
+                    break;
+                };
+                push_blanks(&mut out, &bytes[i..at]);
+                out.push(' ');
+                i = at + 1;
+                if bytes[at] == b'\\' {
+                    // An escape blanks the character it escapes, whatever it is.
+                    if i < bytes.len() {
                         out.push(' ');
+                        i += utf8_width(bytes[i]);
                     }
-                    continue;
-                }
-                if c == '"' {
+                } else {
                     in_string = false;
                 }
-                out.push(' ');
                 continue;
             }
-            // Code state — look for comment openers.
-            if c == '/' && chars.peek().map(|(_, n)| *n) == Some('/') {
-                out.push('/');
-                chars.next();
-                out.push('/');
-                for (_, rest) in chars.by_ref() {
-                    out.push(rest);
-                }
+            // Code state — look for comment openers and string starts.
+            let Some(at) = next_stop(bytes, i, b"/\"") else {
+                push_blanks(&mut out, &bytes[i..]);
                 break;
-            }
-            if c == '/' && chars.peek().map(|(_, n)| *n) == Some('*') {
-                out.push('/');
-                chars.next();
-                out.push('*');
-                in_block = true;
-                continue;
-            }
-            if c == '"' {
+            };
+            push_blanks(&mut out, &bytes[i..at]);
+            i = at + 1;
+            if bytes[at] == b'"' {
                 in_string = true;
                 out.push(' ');
                 continue;
             }
-            out.push(' ');
+            match bytes.get(i) {
+                Some(b'/') => {
+                    out.push_str(&line[at..]);
+                    break;
+                }
+                Some(b'*') => {
+                    out.push_str("/*");
+                    i += 1;
+                    in_block = true;
+                }
+                _ => out.push(' '),
+            }
         }
         // EOL — single-line strings auto-close (we don't carry in_string
         // across lines; multi-line raw strings are an accepted miss case).
@@ -4398,44 +4517,42 @@ fn strip_hash(content: &str) -> String {
         if line_idx > 0 {
             out.push('\n');
         }
-        let mut in_single = false;
-        let mut in_double = false;
-        let mut chars = line.char_indices().peekable();
-        while let Some((_, c)) = chars.next() {
-            if in_single || in_double {
-                if c == '\\' {
-                    out.push(' ');
-                    if chars.next().is_some() {
-                        out.push(' ');
-                    }
-                    continue;
-                }
-                if in_single && c == '\'' {
-                    in_single = false;
-                } else if in_double && c == '"' {
-                    in_double = false;
-                }
+        let bytes = line.as_bytes();
+        // The quote that opened the string being read, if one is.
+        let mut quote: Option<u8> = None;
+        let mut i = 0;
+        while i < bytes.len() {
+            if let Some(open) = quote {
+                let stops: &[u8] = if open == b'"' { b"\\\"" } else { b"\\'" };
+                let Some(at) = next_stop(bytes, i, stops) else {
+                    push_blanks(&mut out, &bytes[i..]);
+                    break;
+                };
+                push_blanks(&mut out, &bytes[i..at]);
                 out.push(' ');
+                i = at + 1;
+                if bytes[at] == b'\\' {
+                    if i < bytes.len() {
+                        out.push(' ');
+                        i += utf8_width(bytes[i]);
+                    }
+                } else {
+                    quote = None;
+                }
                 continue;
             }
-            if c == '#' {
-                out.push('#');
-                for (_, rest) in chars.by_ref() {
-                    out.push(rest);
-                }
+            let Some(at) = next_stop(bytes, i, b"#\"'") else {
+                push_blanks(&mut out, &bytes[i..]);
+                break;
+            };
+            push_blanks(&mut out, &bytes[i..at]);
+            if bytes[at] == b'#' {
+                out.push_str(&line[at..]);
                 break;
             }
-            if c == '"' {
-                in_double = true;
-                out.push(' ');
-                continue;
-            }
-            if c == '\'' {
-                in_single = true;
-                out.push(' ');
-                continue;
-            }
+            quote = Some(bytes[at]);
             out.push(' ');
+            i = at + 1;
         }
     }
     out
@@ -8556,6 +8673,83 @@ mod tests {
         let src = "raw text with Round 254 anywhere\n";
         let out = strip_to_comments(src, CommentSyntax::Unknown);
         assert_eq!(out, src);
+    }
+
+    /// The strippers read bytes, and what they blank is still blanked one space
+    /// per CHARACTER: a two-character Korean string is two spaces, not six. Exact
+    /// strings, because a stripper that kept the line count and moved a column
+    /// would pass every `contains` above.
+    #[test]
+    fn stripping_blanks_one_space_per_character_not_per_byte() {
+        let slash = strip_to_comments("x = \"가나\"; // 주석 §1\n", CommentSyntax::Slash);
+        assert_eq!(slash, format!("{}// 주석 §1", " ".repeat(10)));
+        // A `#` inside either quote is not a comment, and a quote of the other
+        // kind does not close the string it sits in.
+        let hash = strip_to_comments("x = 'a#b' \"c'd#\" # 끝 §2\n", CommentSyntax::Hash);
+        assert_eq!(hash, format!("{}# 끝 §2", " ".repeat(17)));
+    }
+
+    /// An escape blanks the whole character after it, however many bytes it
+    /// is, and a block comment ends at the FIRST `*/` — `**/` included.
+    #[test]
+    fn an_escape_blanks_a_whole_character_and_a_block_ends_at_its_first_close() {
+        let out = strip_to_comments("\"\\가\" /* a **/ b\n", CommentSyntax::Slash);
+        assert_eq!(out, "     /* a **/  ");
+        let open = strip_to_comments("/* a\nb §3\n", CommentSyntax::Slash);
+        assert_eq!(open, "/* a\nb §3", "an unclosed block runs to the end");
+    }
+
+    #[test]
+    fn stripping_reads_crlf_lines_as_lines() {
+        let out = strip_to_comments("a // x\r\nb\r\n", CommentSyntax::Slash);
+        assert_eq!(out, "  // x\n ");
+    }
+
+    /// Every cite on one line, in order — the id is read up to its terminator,
+    /// so the cites after it are still found where they are.
+    #[test]
+    fn extract_section_citations_reads_every_cite_on_a_long_line() {
+        let out = extract_section_citations("// §1, §2.3, §a/b-c §4.\n", &[], &[]);
+        let ids: Vec<&str> = out.iter().map(|(_, id)| id.as_str()).collect();
+        assert_eq!(ids, ["1", "2.3", "a/b-c", "4"]);
+        assert!(out.iter().all(|(line, _)| *line == 1));
+    }
+
+    /// One attribution is one run, and it reads a file once: every axis that
+    /// asks about the file gets the same answer even if the file moves under
+    /// it, and the next run reads it afresh.
+    #[test]
+    fn an_attribution_reads_each_file_once_per_run() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let file = root.join("src/own.rs");
+        std::fs::write(&file, "// §6.2\n").unwrap();
+        let cfg = decay_config(true);
+
+        let run = CitationAttribution::new(root, &cfg, NumberingOriginAxis::derive(root));
+        let first = run.attribute_file(&file).unwrap().cited;
+        assert_eq!(first, vec![(1, "6.2".to_string())]);
+        std::fs::write(&file, "// §7\n").unwrap();
+        assert_eq!(
+            run.attribute_file(&file).unwrap().cited,
+            first,
+            "a second axis in the same run reads what the first read"
+        );
+
+        let next = CitationAttribution::new(root, &cfg, NumberingOriginAxis::derive(root));
+        assert_eq!(
+            next.attribute_file(&file).unwrap().cited,
+            vec![(1, "7".to_string())],
+            "a new run reads the file as it is now"
+        );
+        let gone = root.join("src/gone.rs");
+        assert!(next.attribute_file(&gone).is_none());
+        std::fs::write(&gone, "// §8\n").unwrap();
+        assert!(
+            next.attribute_file(&gone).is_none(),
+            "an unreadable answer is the run's answer too"
+        );
     }
 
     #[test]

@@ -26,7 +26,7 @@
 //! - `bullet_list_preference` — enumeration pattern detection in run-on paragraphs
 
 use mnemosyne_atomic::AtomicStore;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StyleTier {
@@ -464,17 +464,36 @@ fn check_changelog_entry_rule(
         // or its changes_bullets are empty, fall back to the caller-supplied
         // sub_bullets (the parsed-markdown path supplies these; the store-direct
         // path passes an empty slice since the store is authoritative).
-        let (bullets_owned, source_label): (Vec<String>, &'static str) =
-            match atomic_store.entry(entry_id) {
-                Some(atomic) if !atomic.changes_bullets.is_empty() => {
-                    (atomic.changes_bullets.clone(), "changes_bullets")
-                }
-                _ => (fallback_sub_bullets.to_vec(), "sub_bullets"),
-            };
-        let bullets: &[String] = &bullets_owned;
+        let (bullets, source_label): (&[String], &'static str) = match atomic_store.entry(entry_id)
+        {
+            Some(atomic) if !atomic.changes_bullets.is_empty() => {
+                (&atomic.changes_bullets, "changes_bullets")
+            }
+            _ => (fallback_sub_bullets, "sub_bullets"),
+        };
+        // Each bullet's words once, not once per pair it is in (an entry of k
+        // bullets tokenized each of them k - 1 times), and as ids numbered
+        // within this entry, so the pairwise loop compares integers instead of
+        // strings. The counts are the same sets' counts, so every score is the
+        // same number.
+        let mut ids: HashMap<String, usize> = HashMap::new();
+        let words: Vec<Vec<usize>> = bullets
+            .iter()
+            .map(|b| {
+                let mut own: Vec<usize> = word_set(b)
+                    .into_iter()
+                    .map(|w| {
+                        let next = ids.len();
+                        *ids.entry(w).or_insert(next)
+                    })
+                    .collect();
+                own.sort_unstable();
+                own
+            })
+            .collect();
         for i in 0..bullets.len() {
             for j in (i + 1)..bullets.len() {
-                let sim = word_jaccard(&bullets[i], &bullets[j]);
+                let sim = jaccard(&words[i], &words[j]);
                 if sim >= *cap {
                     out.push(make_violation(
                         rule,
@@ -654,33 +673,41 @@ pub fn effective_sentence_length(sentence: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Word-level jaccard. Tokens = whitespace split + lowercase + strip punctuation.
-fn word_jaccard(a: &str, b: &str) -> f64 {
-    let sa: BTreeSet<String> = a
-        .split_whitespace()
+/// The words of `text` for [`jaccard`]: whitespace split + strip punctuation +
+/// lowercase.
+fn word_set(text: &str) -> BTreeSet<String> {
+    text.split_whitespace()
         .map(|w| {
             w.trim_matches(|c: char| !c.is_alphanumeric())
                 .to_lowercase()
         })
         .filter(|w| !w.is_empty())
-        .collect();
-    let sb: BTreeSet<String> = b
-        .split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
-        .filter(|w| !w.is_empty())
-        .collect();
+        .collect()
+}
+
+/// Word-level jaccard of two [`word_set`]s, each given as its words' ids in
+/// ascending order with no repeats.
+fn jaccard(sa: &[usize], sb: &[usize]) -> f64 {
     if sa.is_empty() && sb.is_empty() {
         return 0.0;
     }
-    let inter = sa.intersection(&sb).count() as f64;
-    let union = sa.union(&sb).count() as f64;
-    if union == 0.0 {
+    let (mut i, mut j, mut inter) = (0usize, 0usize, 0usize);
+    while i < sa.len() && j < sb.len() {
+        match sa[i].cmp(&sb[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    let union = sa.len() + sb.len() - inter;
+    if union == 0 {
         0.0
     } else {
-        inter / union
+        inter as f64 / union as f64
     }
 }
 
@@ -929,6 +956,25 @@ mod tests {
         assert!(v
             .iter()
             .any(|x| x.rule_id == "boilerplate_repetition_jaccard"));
+        // The score itself, through the whole path: seven words each, six shared
+        // (`=` is punctuation and drops out), so 6 / 8.
+        assert!(
+            v.iter()
+                .any(|x| x.rule_id == "boilerplate_repetition_jaccard"
+                    && x.message.contains("jaccard = 0.750")),
+            "{v:?}"
+        );
+    }
+
+    /// The pairwise score over word ids is the set formula: |A ∩ B| / |A ∪ B|,
+    /// and two empty bullets score 0 rather than dividing by nothing.
+    #[test]
+    fn jaccard_over_word_ids_is_intersection_over_union() {
+        assert_eq!(jaccard(&[0, 1, 2], &[1, 2, 3]), 0.5);
+        assert_eq!(jaccard(&[0, 1], &[2, 3]), 0.0);
+        assert_eq!(jaccard(&[4, 9], &[4, 9]), 1.0);
+        assert_eq!(jaccard(&[], &[]), 0.0);
+        assert_eq!(jaccard(&[], &[7]), 0.0);
     }
 
     #[test]

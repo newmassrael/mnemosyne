@@ -12813,6 +12813,41 @@
         }
       ]
     },
+    "Round 1348 — validate-workspace reads each file, the store and each committed blob once per run": {
+      "decision_summary": "validate-workspace reads each file, the store and each committed blob once per run, and its two scanners walk bytes instead of characters. Measured with perf on a consumer workspace of 22,929 scanned and excluded files and a sealed ledger of 4,898 entries, one run took 69 s: 22.7 s attributing every scanned and excluded file for the exclusion-integrity axis and 21.9 s attributing the same union again for the numbering-origin line, about 10 s in the boilerplate jaccard (an entry of k bullets tokenized each bullet k - 1 times), 5.9 s reading HEAD and HEAD~1 through nineteen git show calls although eight of nine sealed segments are the same blob at both revisions, about 4.5 s in the walks, which stat every entry twice, and about 3 s loading the 56 MB store four times (ops, validate_atomic_store, the decay surface and the CLI). The CitationAttribution a command already builds once and hands to every axis now keeps what it read, so every axis reads the same bytes. strip_to_comments works on bytes: every byte either state machine reacts to is ASCII, so it jumps between them, copies what it keeps and still writes one space per blanked CHARACTER, the column rule the character walk had. Text with no sigil is neither stripped nor walked, and a section id's tail is read to its terminator, not to the end of the line. The jaccard tokenizes each bullet once and compares integer word ids, so every score is the same number. The CLI loads the store once and passes it to validate_loaded_workspace, its three surfaces and validate_atomic_store, which no longer loads. A run's committed stores are read once per revision, and each file by its git object id, so a blob two revisions share is inflated once; each segment's sha256 is still checked against the main file that lists it. The walk takes the entry's type from the directory read and stats only a symlink. Nothing any axis judges or counts changed: on the consumer tree the output is byte-identical to the pinned build's and the exit status is the same.",
+      "changes_bullets": [
+        "mnemosyne-validate code_refs: CitationAttribution memoizes attribute_file per run; strip_slash and strip_hash on bytes, blanks one per character; extract_section_citations skips sigil-free text and reads an id tail to its terminator; collect_files uses the read's entry type",
+        "mnemosyne-style: the boilerplate jaccard tokenizes each bullet once and scores sorted word ids",
+        "mnemosyne-ops validate: validate_loaded_workspace over a loaded config and store; CommittedStores reads a revision once and a blob once by object id for census contemporaneity and verification records; cascade validate_atomic_store takes the store",
+        "mnemosyne-cli validate-workspace: one load for the report and the decay, commit-ledger and prose-fact surfaces",
+        "tests: exact stripping of Korean text, escapes, block closes and CRLF; every cite on a long line; one read per attribution run; jaccard over word ids, and the 0.750 score through the whole path"
+      ],
+      "verification_bullets": [
+        "consumer workspace (watching-zenoh at 2ce0c67a, worktree unchanged): pinned 74e392e3 build 81.9 s and 69.1 s, this build 18.9 s, 24.4 s and 26.0 s at load average ~55; stdout of every run byte-identical to the pinned build's (diff empty), exit 0 both",
+        "before the byte-wise strip landed, strip_slash and strip_hash were run old and new over every file the consumer walk reaches: 23,518 walked, 14,264 slash and 1,828 hash files, 0 differ",
+        "scripts/verify.sh root suite: 84 targets, 2,250 passed, 0 failed, exit 0",
+        "scripts/check-side-workspaces.sh under scripts/verify.sh: 26 workspaces checked, studio skipped, exit 0"
+      ],
+      "impact_refs": [
+        "code-citation-defense"
+      ],
+      "carry_forward_bullets": [
+        "the remaining 17.5 s of the consumer run (stripping about 7 s, committed stores 3 s, walks 2.5 s, style 2 s) is the next round's, measured the same way",
+        "a verdict cache keyed by what a run read is not built: its key must walk and hash the untracked build output the excluded set holds, and a wrong hit costs more than it saves"
+      ],
+      "verification_runs": [
+        {
+          "command": "cargo test --workspace --locked",
+          "exit_code": 0,
+          "log": "20261204T090827Z-validate-speed-root-419584.log"
+        },
+        {
+          "command": "scripts/check-side-workspaces.sh",
+          "exit_code": 0,
+          "log": "20261204T093343Z-validate-speed-side-2016694.log"
+        }
+      ]
+    },
     "Round 252": {
       "decision_summary": "Parser CommonMark conformance — recognize indented fenced code blocks (§98) and require whitespace after ATX hash sequence (§62)",
       "changes_bullets": [

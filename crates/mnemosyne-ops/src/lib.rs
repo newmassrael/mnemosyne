@@ -68,11 +68,12 @@ pub use mnemosyne_query::{ChangelogEntryView, ChangelogLedgerView, TermHit};
 /// shape rather than three (Round 1224).
 pub use mnemosyne_query::{RelatedSections, SectionView};
 pub use query::{
-    list_changelog, list_inventory, list_sections, query_inventory, query_section, query_term,
-    InventoryEntryView, ListSectionsReport, QuerySectionMode, QuerySectionPayload, QueryTermInput,
+    list_changelog, list_inventory, list_sections, load_workspace, query_inventory, query_section,
+    query_term, InventoryEntryView, ListSectionsReport, QuerySectionMode, QuerySectionPayload,
+    QueryTermInput,
 };
 pub use style::{style_check, StyleCheckInput, StyleCheckReport};
-pub use validate::{validate_workspace, ValidateWorkspaceReport};
+pub use validate::{validate_loaded_workspace, validate_workspace, ValidateWorkspaceReport};
 
 /// Errors surfaced from any op. Thin wrapper that preserves the structured
 /// `AtomicMutateError` variant so callers (mcp) can map cleanly to MCP

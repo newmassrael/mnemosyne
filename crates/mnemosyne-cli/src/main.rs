@@ -2037,13 +2037,18 @@ fn cmd_validate_workspace() -> Result<()> {
     // commit-ledger drift, which gates the exit code at
     // `[commit_ledger].severity = reject` (the R301 default) and is
     // display-only at warn/info (R377).
+    //
+    // The store is read ONCE and every surface below is about those bytes: the
+    // report and the three surfaces each loaded it for themselves, four reads of
+    // one file that could disagree, and on a sealed ledger of 4,898 entries each
+    // read is a second of parsing and hashing.
     let root = workspace_anchor()?;
-    let report = mnemosyne_ops::validate_workspace(&root).map_err(|e| anyhow!("{}", e))?;
+    let (loaded, atomic) = mnemosyne_ops::load_workspace(&root).map_err(|e| anyhow!("{:#}", e))?;
+    let report = mnemosyne_ops::validate_loaded_workspace(&root, &loaded, &atomic)
+        .map_err(|e| anyhow!("{}", e))?;
     print!("{}", report.render_plain());
 
-    print_atomic_decay_surface(&root)?;
-    let atomic = AtomicStore::load(&mnemosyne_ops::cascade::resolve_sidecar(&root, None)?)
-        .map_err(|e| anyhow!("atomic store load: {}", e))?;
+    print_atomic_decay_surface(&root, &atomic)?;
     print_commit_ledger_drift_surface(&root, &atomic)?;
     print_section_prose_fact_assertion_surface(&atomic)?;
 
@@ -2063,7 +2068,10 @@ fn cmd_validate_workspace() -> Result<()> {
 /// `scan_section_decay` against the configured `[plugins.set_equality_validator].paths`. Prints
 /// a one-line summary plus a per-section break-down when any decay surfaces.
 /// Pure informational — does not affect the validate-workspace exit code.
-fn print_atomic_decay_surface(root: &std::path::Path) -> Result<()> {
+fn print_atomic_decay_surface(
+    root: &std::path::Path,
+    store: &mnemosyne_atomic::AtomicStore,
+) -> Result<()> {
     let cfg = match workspace_config() {
         Ok(c) => c,
         Err(_) => return Ok(()),
@@ -2076,12 +2084,6 @@ fn print_atomic_decay_surface(root: &std::path::Path) -> Result<()> {
     {
         Some(c) if !c.paths.is_empty() => c,
         _ => return Ok(()),
-    };
-    let store = match mnemosyne_atomic::AtomicStore::load(&mnemosyne_ops::cascade::resolve_sidecar(
-        root, None,
-    )?) {
-        Ok(s) => s,
-        Err(_) => return Ok(()),
     };
     let mut targets: Vec<&str> = Vec::new();
     for (section_id, section) in &store.sections {

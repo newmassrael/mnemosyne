@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use mnemosyne_atomic::AtomicStore;
 use mnemosyne_config::{discover_config, AbsolutePath};
 
@@ -104,18 +104,16 @@ pub struct AtomicValidationSummary {
 }
 
 /// Validate the atomic store against the supplied workspace section id set.
-/// Pure read — no file writes, side effect free. Shared by
-/// validate-workspace and audit ledgers as the single audit definition.
+/// Pure — no file reads or writes. Shared by validate-workspace and audit
+/// ledgers as the single audit definition.
+///
+/// Takes the store its caller already loaded rather than loading it again: the
+/// section id set it is judged against is derived from that same store, and a
+/// second read of the file could disagree with the first.
 pub fn validate_atomic_store(
-    anchor: &Path,
+    store: &AtomicStore,
     section_id_set: &BTreeSet<String>,
-) -> Result<AtomicValidationSummary> {
-    // Honor `[atomic].sidecar_path` config so the read / validation path
-    // sees the same store the mutate path wrote to. `anchor` is a discovery
-    // start.
-    let sidecar_path = resolve_sidecar(anchor, None)?;
-    let store = AtomicStore::load(&sidecar_path).map_err(|e| anyhow!("{}", e))?;
-
+) -> AtomicValidationSummary {
     let mut orphan_entry_refs = Vec::new();
     for (entry_id, entry) in &store.changelog_entries {
         for r in &entry.impact_refs {
@@ -157,12 +155,12 @@ pub fn validate_atomic_store(
         }
     }
 
-    Ok(AtomicValidationSummary {
+    AtomicValidationSummary {
         entries: store.changelog_entries.len(),
         sections: store.sections.len(),
         orphan_entry_refs,
         orphan_section_refs,
-    })
+    }
 }
 
 #[cfg(test)]
