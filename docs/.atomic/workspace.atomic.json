@@ -98,6 +98,39 @@
         }
       ]
     },
+    "E-70a91216fb733a96": {
+      "seq": 1351,
+      "decision_summary": "check-sequence-stamp proves that a staged commit adds only a ledger stamp, which is option (b) of Round 1349's design: a committer that only sequences pending entries proves that stamping is all it changed, instead of validating the whole store again. The verb compares the store in the git index with the store committed at --against <rev>, both spliced from their segments, and admits exactly one kind of difference: entries pending at <rev> gained seqs, consecutive from <rev>'s high water, and only ledger_layout.segments may differ besides. Any other difference is named (the first one found), and so is a commit that stamped nothing. A verdict it cannot reach (an argument, an unreadable side or revision) exits 2, never 0. The comparison is a pure function in mnemosyne-atomic (check_sequence_stamp over two parsed stores); reading a store out of git moved into one ops module, git_store (a revision or the index), and validate's committed-store reader now goes through it with its cache and messages unchanged, so the repository has one git reader of a store instead of two. The verb inherits GIT_INDEX_FILE, so under a pre-commit hook it reads the index the commit will record.",
+      "changes_bullets": [
+        "mnemosyne-atomic ledger_seq: check_sequence_stamp(&Value, &Value) admits only pending entries gaining consecutive seqs from the base's high water, plus ledger_layout.segments; every other difference is named",
+        "mnemosyne-ops git_store: GitSide::Revision|Index and spliced_store, the one reader of a store out of git; validate's CommittedStores::file reads through it",
+        "mnemosyne-cli: check-sequence-stamp --against <rev> [--sidecar] [--json], exit 0 stamp, 1 not a stamp, 2 cannot tell; CliError::Exit(u8) carries a verdict's own exit code",
+        "docs: the workflow resource names the verb as the stamping committer's proof",
+        "tests: six atomic stamp cases (a stamp, an unstamped change, a gap, a rewrite, nothing stamped, a segment move); a cli smoke over a real repository at a revision and at the index"
+      ],
+      "verification_bullets": [
+        "mnemosyne-atomic stamp tests 6 passed; cli check_sequence_stamp_smoke 2 passed; help_registry 4 passed; docs_match_reality 6 passed; ops validate:: 9 passed; verification_record_smoke 15 passed, the committed-store reads at a sealed revision and under a hook's GIT_DIR included",
+        "the landing's own verify on 8eea044, rebased onto Round 1350: scripts/verify.sh root 84 test binaries, 2263 passed, 0 failed (exit 0); check-side-workspaces exit 0"
+      ],
+      "impact_refs": [
+        "atomic-store-mutate-api"
+      ],
+      "carry_forward_bullets": [
+        "no consumer calls the verb yet: a stamping committer that runs it in its pre-commit (watching-zenoh's land queue integrator, once its pin reaches schema 50) is the consumer's own round"
+      ],
+      "verification_runs": [
+        {
+          "command": "cargo test --workspace --locked --no-fail-fast",
+          "exit_code": 0,
+          "log": "20261204T153059Z-stamp-root-2591747.log"
+        },
+        {
+          "command": "bash scripts/check-side-workspaces.sh",
+          "exit_code": 0,
+          "log": "20261204T161121Z-stamp-side-1056446.log"
+        }
+      ]
+    },
     "Round 1000": {
       "seq": 1000,
       "decision_summary": "R1000 (BUILD) — no crate that two wires share decides a path from the process's working directory any more, and the same argument no longer means two things. Round 998 found an agent's `order_path` reading a file beside this source; Round 999 verified the premise and found the rule deliberate — Round 538 made an explicit override CWD-relative to match `--sidecar` and `--manifest` — and documented it. STAR THE DEFECT WAS NEVER WHICH BASE TO PICK. It was that a raw path string is ambiguous by construction, so the answer got deferred INTO a library, and the only thing a library has to guess with is ambient process state. `resolve_canon_order_file` called `std::env::current_dir()`; so did `resolve_sidecar`; so did `discover_config` for a relative start. One function, two callers, two different worlds. STAR SO THE TYPE ANSWERS IT: `AbsolutePath` cannot be constructed without naming a base, and every path override crossing into `ops` is now one. Round 538's rule is unchanged and lives where it belongs — the CLI reads the working directory because a path typed at a prompt is relative to where the user stands — and the MCP wire answers for itself. Measured end to end: from a subdirectory, `--order order.json` still resolves beside the user, and from the workspace root the same name still resolves there and fails naming that path. Nothing an operator sees has moved. STAR AND THE SWEEP FOUND A SECOND, QUIETER SPLIT. `--rules` was joined to the WORKSPACE ROOT while `--order` was joined to the WORKING DIRECTORY, in the same command, in adjacent functions. Nothing said so and nothing could have caught it, because each was locally reasonable. Both now use the base their own wire named. STAR THE PROPERTY IS GATED RATHER THAN ANNOUNCED. `no_library_crate_resolves_a_path_from_the_working_directory` walks every tracked library source and exempts the two wires BY NAME, since a wire is exactly the place that may read it. It is one grep away from coming back the next time an override needs resolving somewhere convenient. STAR THE DEAD HELPER IS GONE, not left as a convenience: `resolve_explicit_cli_path` had one caller, that caller was the CWD branch, and when the branch went the function went with it. STAR THIS ROUND CHANGES NO BEHAVIOUR. The MCP wire still resolves against the working directory, in one line that now sits at the wire and says what it is; moving it to the workspace is Round 1001 and lands alone so it can be reverted alone.",

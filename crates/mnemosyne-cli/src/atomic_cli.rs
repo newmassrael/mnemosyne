@@ -4784,6 +4784,88 @@ pub fn cmd_sequence_changelog_entries(
     Ok(())
 }
 
+/// Round 1349 — `check-sequence-stamp`: whether the store in the index is the
+/// store committed at `--against` plus a stamp and nothing else
+/// ([`mnemosyne_atomic::check_sequence_stamp`]). A committer that stamps a tree
+/// another step already validated asks this instead of validating again. Its exit
+/// code is the verdict: 0 a stamp, 1 not a stamp, 2 cannot tell (an argument, or
+/// a side that cannot be read). A caller that skips work on 0 therefore fails
+/// closed on everything else.
+pub fn cmd_check_sequence_stamp(workspace_root: &Path, args: &[String]) -> Result<(), CliError> {
+    let mut against: Option<String> = None;
+    let mut sidecar: Option<String> = None;
+    let mut json = false;
+    let cannot_tell = |why: String, json: bool| {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"verdict": "unreadable", "error": why})
+            );
+        } else {
+            eprintln!("check-sequence-stamp: cannot tell: {why}");
+        }
+        CliError::Exit(2)
+    };
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let mut value = |flag: &str| {
+            iter.next()
+                .cloned()
+                .ok_or_else(|| cannot_tell(format!("{flag} missing"), json))
+        };
+        match arg.as_str() {
+            "--against" => against = Some(value("--against")?),
+            "--sidecar" => sidecar = Some(value("--sidecar")?),
+            "--json" => json = true,
+            other => return Err(cannot_tell(format!("unknown flag `{other}`"), json)),
+        }
+    }
+    let against =
+        against.ok_or_else(|| cannot_tell("--against <git rev> is required".into(), json))?;
+    let sidecar_path = cli_path(sidecar.as_deref())
+        .and_then(|over| resolve_sidecar(workspace_root, over.as_ref()))
+        .map_err(|e| cannot_tell(format!("{e:#}"), json))?;
+    let prefix = mnemosyne_ops::workspace_entry_id_prefix(workspace_root)
+        .map_err(|e| cannot_tell(e.to_string(), json))?;
+    use mnemosyne_ops::git_store::{spliced_store, GitSide};
+    let before = spliced_store(&sidecar_path, GitSide::Revision(&against))
+        .map_err(|e| cannot_tell(e, json))?;
+    let after = spliced_store(&sidecar_path, GitSide::Index).map_err(|e| cannot_tell(e, json))?;
+    match mnemosyne_atomic::check_sequence_stamp(&before, &after) {
+        Ok(stamped) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"verdict": "stamp", "against": against, "stamped": stamped})
+                );
+            } else {
+                println!(
+                    "check-sequence-stamp: the index is {against} plus a stamp of {} entr{}",
+                    stamped.len(),
+                    if stamped.len() == 1 { "y" } else { "ies" }
+                );
+                for e in &stamped {
+                    println!("  {} -> {}{}", e.entry_id, prefix, e.seq);
+                }
+            }
+            Ok(())
+        }
+        Err(difference) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"verdict": "not-a-stamp", "against": against, "difference": difference})
+                );
+            } else {
+                println!(
+                    "check-sequence-stamp: the index is not {against} plus a stamp: {difference}"
+                );
+            }
+            Err(CliError::Exit(1))
+        }
+    }
+}
+
 // ============================================================================
 // Inventory mutate CLI handlers (Round 274, Phase 1A).
 // ============================================================================

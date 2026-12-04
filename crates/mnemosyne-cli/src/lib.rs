@@ -41,6 +41,10 @@ pub enum CliError {
     /// The command already printed its own formatted error; `main` only sets
     /// the exit code.
     AlreadyReported,
+    /// The command already printed a verdict whose exit code carries more than
+    /// pass or fail (Round 1349's `check-sequence-stamp`: 1 is "not a stamp", 2
+    /// is "cannot tell"); `main` exits with exactly this code.
+    Exit(u8),
 }
 
 impl From<anyhow::Error> for CliError {

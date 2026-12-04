@@ -11,6 +11,7 @@
 
 pub mod cascade;
 pub mod citations;
+pub mod git_store;
 pub mod query;
 pub mod style;
 pub mod validate;

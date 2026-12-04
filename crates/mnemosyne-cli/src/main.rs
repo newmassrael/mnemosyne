@@ -135,6 +135,7 @@ fn main() -> ExitCode {
         // is a typed variant threaded up from the command, not a marker
         // recovered by `downcast`.
         Err(CliError::AlreadyReported) => ExitCode::FAILURE,
+        Err(CliError::Exit(code)) => ExitCode::from(code),
         Err(CliError::Message(e)) => {
             eprintln!("error: {:#}", e);
             ExitCode::FAILURE
@@ -1285,6 +1286,18 @@ static COMMANDS: &[Command] = &[
             "   Idempotent: a named entry already sequenced is reported and left as it is, and a run that finds nothing pending writes nothing. No seq is ever rewritten, none can be chosen, and a legacy sub-round label is refused. Runs no validation; writes the main file, and a new segment file when a stamped entry makes a sealed ledger due for one",
         ],
         run: |c| atomic_cli::cmd_sequence_changelog_entries(&c.anchor()?, c.rest()),
+    },
+    Command {
+        name: "check-sequence-stamp",
+        aliases: &[],
+        group: Some(&GROUP_ATOMIC_MUTATE),
+        blank_before: false,
+        usage: &["check-sequence-stamp --against <git rev> [--sidecar <path>] [--json]"],
+        notes: &[
+            "   Whether the store in the git INDEX is the store committed at <rev> plus a stamp and nothing else (Round 1349): entries pending at <rev> gained seqs running from its high water up; every other value of the spliced document is equal (segment moves aside)",
+            "   Exit 0: a stamp, and its entries are listed. Exit 1: not a stamp, and the first other difference is named. Exit 2: a side cannot be read. Reads both sides through git; runs no validation and writes nothing",
+        ],
+        run: |c| atomic_cli::cmd_check_sequence_stamp(&c.anchor()?, c.rest()),
     },
     Command {
         name: "set-changelog-publishable-decision-summary",

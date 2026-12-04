@@ -1173,31 +1173,14 @@ impl CommittedStores {
                  the first commit)"
             )
         };
-        let out = mnemosyne_core::git_in(dir)
-            .args([
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("{rev}:./{relative}"),
-            ])
-            .output()
-            .map_err(|_| "git is not runnable here".to_string())?;
-        if !out.status.success() {
-            return Err(missing());
-        }
-        let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let spec = crate::git_store::GitSide::Revision(rev).spec(relative);
+        let id = crate::git_store::object_id(dir, &spec)?.ok_or_else(missing)?;
         if let Some(bytes) = self.blobs.borrow().get(&id) {
             return Ok(bytes.clone());
         }
-        let out = mnemosyne_core::git_in(dir)
-            .args(["cat-file", "blob", &id])
-            .output()
-            .map_err(|_| "git is not runnable here".to_string())?;
-        if !out.status.success() {
-            return Err(missing());
-        }
-        self.blobs.borrow_mut().insert(id, out.stdout.clone());
-        Ok(out.stdout)
+        let bytes = crate::git_store::blob(dir, &id)?.ok_or_else(missing)?;
+        self.blobs.borrow_mut().insert(id, bytes.clone());
+        Ok(bytes)
     }
 
     /// Round 1345 — the store `rev` committed, as the ONE ledger it is: the main

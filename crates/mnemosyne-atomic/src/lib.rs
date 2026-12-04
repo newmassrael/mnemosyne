@@ -35,8 +35,9 @@ mod ledger_layout;
 pub use ledger_layout::{splice_ledger_segments_from, LedgerLayout, LedgerSegment};
 pub mod ledger_seq;
 pub use ledger_seq::{
-    derive_entry_id, filed_round, ledger_sequence_report, sequence_changelog_entries,
-    LedgerPosition, LedgerSequenceReport, SequenceReceipt, SequencedEntry,
+    check_sequence_stamp, derive_entry_id, filed_round, ledger_sequence_report,
+    sequence_changelog_entries, LedgerPosition, LedgerSequenceReport, SequenceReceipt,
+    SequencedEntry,
 };
 pub mod project;
 pub mod redact;

@@ -400,6 +400,126 @@ pub fn ledger_sequence_report(store: &AtomicStore) -> LedgerSequenceReport {
     report
 }
 
+/// Round 1349 — whether `after` is `before` with a stamp and nothing else.
+///
+/// Both are the RAW documents with every sealed segment spliced in
+/// ([`crate::splice_ledger_segments_from`]), so an entry that moved between the
+/// main file and a segment is the same entry, and the segment list itself
+/// (`ledger_layout.segments`) is the one field allowed to differ. Everything else
+/// must be equal value for value. The only change admitted on top of that:
+/// entries that were PENDING in `before` (no seq, not a legacy label) hold a seq
+/// in `after`, and those seqs run consecutively from `before`'s [`high_water`]
+/// up — exactly what [`sequence_changelog_entries`] writes. A seq that changed or
+/// vanished, a label that gained one, a gap, an added or removed entry, or a
+/// changed body or field is not a stamp, and neither is no change at all.
+///
+/// This is how a committer that stamps a tree another step already validated
+/// (a landing queue's integrator) proves it added nothing to judge, in O(store)
+/// and without the tier rules. `Ok` holds the stamped entries in seq order;
+/// `Err` names the first difference that is not a stamp.
+pub fn check_sequence_stamp(before: &Value, after: &Value) -> Result<Vec<SequencedEntry>, String> {
+    const ENTRIES: &str = "changelog_entries";
+    const LAYOUT: &str = "ledger_layout";
+    let (Some(b), Some(a)) = (before.as_object(), after.as_object()) else {
+        return Err("a side is not a JSON object".into());
+    };
+    let top: BTreeSet<&String> = b.keys().chain(a.keys()).collect();
+    for key in top {
+        if key == ENTRIES || key == LAYOUT {
+            continue;
+        }
+        if b.get(key) != a.get(key) {
+            return Err(format!("`{key}` differs"));
+        }
+    }
+    let without_segments = |doc: &serde_json::Map<String, Value>| {
+        let mut layout = doc.get(LAYOUT).cloned();
+        if let Some(Value::Object(l)) = layout.as_mut() {
+            l.remove("segments");
+        }
+        layout
+    };
+    if without_segments(b) != without_segments(a) {
+        return Err(format!("`{LAYOUT}` differs beyond its segment list"));
+    }
+    fn entries<'d>(
+        doc: &'d serde_json::Map<String, Value>,
+        empty: &'d serde_json::Map<String, Value>,
+        side: &str,
+    ) -> Result<&'d serde_json::Map<String, Value>, String> {
+        match doc.get("changelog_entries") {
+            None => Ok(empty),
+            Some(Value::Object(o)) => Ok(o),
+            Some(_) => Err(format!("`changelog_entries` {side} is not an object")),
+        }
+    }
+    let empty = serde_json::Map::new();
+    let (b, a) = (entries(b, &empty, "before")?, entries(a, &empty, "after")?);
+    if let Some(id) = a.keys().find(|id| !b.contains_key(*id)) {
+        return Err(format!("entry `{id}` was added"));
+    }
+    if let Some(id) = b.keys().find(|id| !a.contains_key(*id)) {
+        return Err(format!("entry `{id}` was removed"));
+    }
+    let seq_of = |id: &str, e: &Value| -> Result<Option<u64>, String> {
+        match e.get("seq") {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .map(Some)
+                .ok_or_else(|| format!("entry `{id}` holds a seq that is not a round: {v}")),
+        }
+    };
+    let without_seq = |e: &Value| {
+        let mut e = e.clone();
+        if let Value::Object(o) = &mut e {
+            o.remove("seq");
+        }
+        e
+    };
+    let mut high = 0;
+    let mut stamped = Vec::new();
+    for (id, was) in b {
+        let now = &a[id];
+        if without_seq(was) != without_seq(now) {
+            return Err(format!("entry `{id}` changed beyond its seq"));
+        }
+        let (old, new) = (seq_of(id, was)?, seq_of(id, now)?);
+        let label = legacy_round(id).map(|(round, _)| round);
+        high = high.max(old.or(label).unwrap_or(0));
+        match (old, new) {
+            (Some(o), Some(n)) if o == n => {}
+            (Some(o), Some(n)) => {
+                return Err(format!("entry `{id}`'s seq changed from {o} to {n}"));
+            }
+            (Some(o), None) => return Err(format!("entry `{id}` lost its seq {o}")),
+            (None, None) => {}
+            (None, Some(n)) if label.is_some() => {
+                return Err(format!(
+                    "the label `{id}` gained the seq {n}; a label is never sequenced"
+                ));
+            }
+            (None, Some(n)) => stamped.push(SequencedEntry {
+                entry_id: id.clone(),
+                seq: n,
+            }),
+        }
+    }
+    if stamped.is_empty() {
+        return Err("nothing was stamped: the two stores are equal".into());
+    }
+    stamped.sort_by_key(|e| e.seq);
+    let want: Vec<u64> = (high + 1..).take(stamped.len()).collect();
+    let got: Vec<u64> = stamped.iter().map(|e| e.seq).collect();
+    if got != want {
+        return Err(format!(
+            "the stamped seqs are {got:?}; a stamp runs consecutively from the high water {high} \
+             up, so they would be {want:?}"
+        ));
+    }
+    Ok(stamped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,5 +822,99 @@ mod tests {
             report.duplicate_seq
         );
         assert_eq!(report.violations().len(), 3);
+    }
+
+    /// Two stores as `check_sequence_stamp` reads them: spliced raw documents.
+    fn stamp_pair() -> (Value, Value) {
+        let before = json!({
+            "schema_version": 50,
+            "sections": {"s": {"title": "kept"}},
+            "ledger_layout": {"segment_entries": 2, "segments": []},
+            "changelog_entries": {
+                "Round 2": {"seq": 2, "decision_summary": "two"},
+                "Round 3a": {"decision_summary": "a label"},
+                "E-0000000000000001": {"decision_summary": "pending one"},
+                "E-0000000000000002": {"decision_summary": "pending two"},
+            }
+        });
+        let mut after = before.clone();
+        after["changelog_entries"]["E-0000000000000002"]["seq"] = json!(4);
+        after["changelog_entries"]["E-0000000000000001"]["seq"] = json!(5);
+        after["ledger_layout"]["segments"] = json!([{"file": "ledger/segment-0001.json"}]);
+        (before, after)
+    }
+
+    #[test]
+    fn a_stamp_from_the_high_water_up_is_a_stamp_wherever_the_entries_sit() {
+        let (before, after) = stamp_pair();
+        let stamped = check_sequence_stamp(&before, &after).expect("a stamp");
+        let got: Vec<(&str, u64)> = stamped
+            .iter()
+            .map(|e| (e.entry_id.as_str(), e.seq))
+            .collect();
+        assert_eq!(
+            got,
+            [("E-0000000000000002", 4), ("E-0000000000000001", 5)],
+            "the label's number is the high water, and the named order is kept"
+        );
+    }
+
+    #[test]
+    fn anything_but_a_stamp_is_named() {
+        let refused = |change: &dyn Fn(&mut Value), says: &str| {
+            let (before, mut after) = stamp_pair();
+            change(&mut after);
+            let why = check_sequence_stamp(&before, &after).expect_err(says);
+            assert!(why.contains(says), "{says:?} not in {why:?}");
+        };
+        refused(
+            &|a| a["sections"]["s"]["title"] = json!("moved"),
+            "`sections` differs",
+        );
+        refused(
+            &|a| a["ledger_layout"]["segment_entries"] = json!(3),
+            "beyond its segment list",
+        );
+        refused(
+            &|a| a["changelog_entries"]["E-0000000000000001"]["decision_summary"] = json!("x"),
+            "changed beyond its seq",
+        );
+        refused(
+            &|a| a["changelog_entries"]["Round 2"]["seq"] = json!(9),
+            "seq changed from 2 to 9",
+        );
+        refused(
+            &|a| {
+                a["changelog_entries"]["Round 2"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("seq");
+            },
+            "lost its seq 2",
+        );
+        refused(
+            &|a| a["changelog_entries"]["Round 3a"]["seq"] = json!(6),
+            "a label is never sequenced",
+        );
+        refused(
+            &|a| a["changelog_entries"]["E-0000000000000001"]["seq"] = json!(6),
+            "consecutively from the high water 3",
+        );
+        refused(
+            &|a| a["changelog_entries"]["E-00000000000000ff"] = json!({"seq": 6}),
+            "was added",
+        );
+        refused(
+            &|a| {
+                a["changelog_entries"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("Round 2");
+            },
+            "was removed",
+        );
+        let (before, _) = stamp_pair();
+        let why = check_sequence_stamp(&before, &before).expect_err("no change");
+        assert!(why.contains("nothing was stamped"), "{why}");
     }
 }

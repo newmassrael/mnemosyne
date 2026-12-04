@@ -65,6 +65,9 @@ no doc list to resolve against.)
 3. Call `append_changelog_entry`.
 4. Run `validate_workspace`. A queue's integrator (or, in a repository
    with no queue, the committer) then runs `sequence-changelog-entries`.
+   A commit that adds only that stamp to a tree already validated proves it
+   with `mnemosyne-cli check-sequence-stamp --against <rev>` (exit 0)
+   instead of validating again.
 
 ## When validate_workspace fails
 

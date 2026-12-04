@@ -89,6 +89,9 @@ mod bounded_fetch_steps;
 #[path = "build_width.rs"]
 mod build_width;
 
+#[path = "check_sequence_stamp_smoke.rs"]
+mod check_sequence_stamp_smoke;
+
 #[path = "commit_ledger_gate_smoke.rs"]
 mod commit_ledger_gate_smoke;
 
