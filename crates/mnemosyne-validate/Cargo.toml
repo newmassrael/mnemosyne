@@ -18,6 +18,8 @@ serde_json.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 regex.workspace = true
+# The comment stripper finds the next byte it reacts to a block at a time.
+memchr.workspace = true
 # Round 1324 — the inventory attribute axis parses a declared document as XML.
 roxmltree.workspace = true
 # Round 1334 — a declared citation reader is handed the document on stdin from a

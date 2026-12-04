@@ -4312,7 +4312,7 @@ impl<'a> CitationAttribution<'a> {
         // Stripping only blanks characters out — it never writes a `§` — so a
         // file without the sigil cites nothing either way, and is not stripped.
         let content = if self.comment_only && raw.contains('§') {
-            strip_to_comments(&raw, comment_syntax_for(file))
+            strip_for_section_citations(&raw, comment_syntax_for(file))
         } else {
             raw
         };
@@ -4388,8 +4388,27 @@ pub fn numbering_origin_coverage(
 pub fn strip_to_comments(content: &str, syntax: CommentSyntax) -> String {
     match syntax {
         CommentSyntax::Unknown => content.to_string(),
-        CommentSyntax::Slash => strip_slash(content),
-        CommentSyntax::Hash => strip_hash(content),
+        CommentSyntax::Slash => strip_slash(content, Keep::Every),
+        CommentSyntax::Hash => strip_hash(content, Keep::Every),
+    }
+}
+
+/// [`strip_to_comments`] for a reader of section citations alone: the lines
+/// [`extract_section_citations`] reads come back exactly as that function
+/// strips them, and every other line comes back empty.
+///
+/// That reader acts on a line only when it holds the sigil, and looks at one
+/// other line, the one before it, for the prefix a wrapped comment carries. So
+/// those are the lines written. A line between them is still READ when a state
+/// crosses lines (a `/*` block), because a block opened there is still open on
+/// the next line that is written; it is only not written. On a consumer tree of
+/// 22,929 files, 17,979 hold the sigil and nearly all of their lines do not, so
+/// the run spent its stripping time blanking text nobody read.
+fn strip_for_section_citations(content: &str, syntax: CommentSyntax) -> String {
+    match syntax {
+        CommentSyntax::Unknown => content.to_string(),
+        CommentSyntax::Slash => strip_slash(content, Keep::AroundSigil),
+        CommentSyntax::Hash => strip_hash(content, Keep::AroundSigil),
     }
 }
 
@@ -4402,7 +4421,8 @@ pub fn strip_to_comments(content: &str, syntax: CommentSyntax) -> String {
 // column count from depending on the script a string was written in. The
 // character walk pushed every character of every file through `String::push`,
 // and on a consumer tree of 22,929 files it was half of what validate-workspace
-// spent.
+// spent. The jump to the next such byte is memchr's, which reads a block of
+// bytes per step where a loop over the slice reads one.
 
 /// Byte length of the UTF-8 character that starts with `lead`.
 fn utf8_width(lead: u8) -> usize {
@@ -4426,53 +4446,99 @@ fn push_blanks(out: &mut String, text: &[u8]) {
     }
 }
 
-/// Where the next byte among `stops` is in `bytes[from..]`, as an index into
-/// `bytes`.
-fn next_stop(bytes: &[u8], from: usize, stops: &[u8]) -> Option<usize> {
-    bytes[from..]
-        .iter()
-        .position(|b| stops.contains(b))
-        .map(|k| from + k)
+/// Which lines a stripper writes out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// Every line: what [`strip_to_comments`] promises its callers.
+    Every,
+    /// A line that holds the section sigil, and the line before it; every other
+    /// line comes back empty. See [`strip_for_section_citations`].
+    AroundSigil,
 }
 
-fn strip_slash(content: &str) -> String {
-    let mut out = String::with_capacity(content.len());
-    let mut in_block = false;
-    for (line_idx, line) in content.lines().enumerate() {
-        if line_idx > 0 {
-            out.push('\n');
+/// Each line of `content` with whether `keep` writes it out.
+fn kept_lines(content: &str, keep: Keep) -> impl Iterator<Item = (&str, bool)> {
+    let holds_sigil = |line: &str| line.contains('§');
+    let mut lines = content.lines().peekable();
+    let mut holds = keep == Keep::AroundSigil && lines.peek().is_some_and(|l| holds_sigil(l));
+    std::iter::from_fn(move || {
+        let line = lines.next()?;
+        let written = match keep {
+            Keep::Every => true,
+            Keep::AroundSigil => {
+                let next_holds = lines.peek().is_some_and(|l| holds_sigil(l));
+                let written = holds || next_holds;
+                holds = next_holds;
+                written
+            }
+        };
+        Some((line, written))
+    })
+}
+
+/// Where a stripper writes one line: into the output when the line is kept,
+/// nowhere when it is only read for the state it leaves behind.
+struct LineOut<'o> {
+    out: &'o mut String,
+    written: bool,
+}
+
+impl LineOut<'_> {
+    fn keep(&mut self, text: &str) {
+        if self.written {
+            self.out.push_str(text);
         }
+    }
+
+    fn blank(&mut self, text: &[u8]) {
+        if self.written {
+            push_blanks(self.out, text);
+        }
+    }
+}
+
+fn strip_slash(content: &str, keep: Keep) -> String {
+    let mut text = String::with_capacity(content.len());
+    let mut in_block = false;
+    for (line_idx, (line, written)) in kept_lines(content, keep).enumerate() {
+        if line_idx > 0 {
+            text.push('\n');
+        }
+        let mut out = LineOut {
+            out: &mut text,
+            written,
+        };
         let bytes = line.as_bytes();
         let mut in_string = false;
         let mut i = 0;
         while i < bytes.len() {
             if in_block {
                 // Kept verbatim through the first `*/`, which closes it.
-                match line[i..].find("*/") {
+                match memchr::memmem::find(&bytes[i..], b"*/") {
                     Some(k) => {
-                        out.push_str(&line[i..i + k + 2]);
+                        out.keep(&line[i..i + k + 2]);
                         i += k + 2;
                         in_block = false;
                     }
                     None => {
-                        out.push_str(&line[i..]);
+                        out.keep(&line[i..]);
                         i = bytes.len();
                     }
                 }
                 continue;
             }
             if in_string {
-                let Some(at) = next_stop(bytes, i, b"\\\"") else {
-                    push_blanks(&mut out, &bytes[i..]);
+                let Some(at) = memchr::memchr2(b'\\', b'"', &bytes[i..]).map(|k| i + k) else {
+                    out.blank(&bytes[i..]);
                     break;
                 };
-                push_blanks(&mut out, &bytes[i..at]);
-                out.push(' ');
+                out.blank(&bytes[i..at]);
+                out.keep(" ");
                 i = at + 1;
                 if bytes[at] == b'\\' {
                     // An escape blanks the character it escapes, whatever it is.
                     if i < bytes.len() {
-                        out.push(' ');
+                        out.keep(" ");
                         i += utf8_width(bytes[i]);
                     }
                 } else {
@@ -4481,59 +4547,66 @@ fn strip_slash(content: &str) -> String {
                 continue;
             }
             // Code state — look for comment openers and string starts.
-            let Some(at) = next_stop(bytes, i, b"/\"") else {
-                push_blanks(&mut out, &bytes[i..]);
+            let Some(at) = memchr::memchr2(b'/', b'"', &bytes[i..]).map(|k| i + k) else {
+                out.blank(&bytes[i..]);
                 break;
             };
-            push_blanks(&mut out, &bytes[i..at]);
+            out.blank(&bytes[i..at]);
             i = at + 1;
             if bytes[at] == b'"' {
                 in_string = true;
-                out.push(' ');
+                out.keep(" ");
                 continue;
             }
             match bytes.get(i) {
                 Some(b'/') => {
-                    out.push_str(&line[at..]);
+                    out.keep(&line[at..]);
                     break;
                 }
                 Some(b'*') => {
-                    out.push_str("/*");
+                    out.keep("/*");
                     i += 1;
                     in_block = true;
                 }
-                _ => out.push(' '),
+                _ => out.keep(" "),
             }
         }
         // EOL — single-line strings auto-close (we don't carry in_string
         // across lines; multi-line raw strings are an accepted miss case).
     }
-    out
+    text
 }
 
-fn strip_hash(content: &str) -> String {
-    let mut out = String::with_capacity(content.len());
-    for (line_idx, line) in content.lines().enumerate() {
+fn strip_hash(content: &str, keep: Keep) -> String {
+    let mut text = String::with_capacity(content.len());
+    for (line_idx, (line, written)) in kept_lines(content, keep).enumerate() {
         if line_idx > 0 {
-            out.push('\n');
+            text.push('\n');
         }
+        // No state crosses a line here, so a line nobody reads is not read.
+        if !written {
+            continue;
+        }
+        let mut out = LineOut {
+            out: &mut text,
+            written,
+        };
         let bytes = line.as_bytes();
         // The quote that opened the string being read, if one is.
         let mut quote: Option<u8> = None;
         let mut i = 0;
         while i < bytes.len() {
             if let Some(open) = quote {
-                let stops: &[u8] = if open == b'"' { b"\\\"" } else { b"\\'" };
-                let Some(at) = next_stop(bytes, i, stops) else {
-                    push_blanks(&mut out, &bytes[i..]);
+                let Some(at) = memchr::memchr2(b'\\', open, &bytes[i..]).map(|k| i + k) else {
+                    out.blank(&bytes[i..]);
                     break;
                 };
-                push_blanks(&mut out, &bytes[i..at]);
-                out.push(' ');
+                out.blank(&bytes[i..at]);
+                out.keep(" ");
                 i = at + 1;
                 if bytes[at] == b'\\' {
                     if i < bytes.len() {
-                        out.push(' ');
+                        out.keep(" ");
                         i += utf8_width(bytes[i]);
                     }
                 } else {
@@ -4541,21 +4614,21 @@ fn strip_hash(content: &str) -> String {
                 }
                 continue;
             }
-            let Some(at) = next_stop(bytes, i, b"#\"'") else {
-                push_blanks(&mut out, &bytes[i..]);
+            let Some(at) = memchr::memchr3(b'#', b'"', b'\'', &bytes[i..]).map(|k| i + k) else {
+                out.blank(&bytes[i..]);
                 break;
             };
-            push_blanks(&mut out, &bytes[i..at]);
+            out.blank(&bytes[i..at]);
             if bytes[at] == b'#' {
-                out.push_str(&line[at..]);
+                out.keep(&line[at..]);
                 break;
             }
             quote = Some(bytes[at]);
-            out.push(' ');
+            out.keep(" ");
             i = at + 1;
         }
     }
-    out
+    text
 }
 
 /// Normalize a changelog identifier of EITHER stored shape to the citation
@@ -8721,6 +8794,60 @@ mod tests {
     fn stripping_reads_crlf_lines_as_lines() {
         let out = strip_to_comments("a // x\r\nb\r\n", CommentSyntax::Slash);
         assert_eq!(out, "  // x\n ");
+    }
+
+    /// The section reader's strip writes the line that holds the sigil and the
+    /// line before it exactly as the full strip does, leaves every other line
+    /// empty, and so finds the same citations, the wrapped-prefix carry
+    /// included.
+    #[test]
+    fn stripping_for_section_citations_writes_what_the_reader_reads() {
+        let numeric = vec!["WAI-ARIA".to_string()];
+        let cases = [
+            (
+                "fn a() {}\n/// WAI-ARIA 1.2\n/// §6.6.6\nlet s = \"§9\"; // §2\nx\n// §3 \"q\"\n",
+                CommentSyntax::Slash,
+            ),
+            (
+                "a = 1\n# 앞\nb = '§9' # §4\n\n# §5\nc = 2\n",
+                CommentSyntax::Hash,
+            ),
+        ];
+        for (src, syntax) in cases {
+            let full = strip_to_comments(src, syntax);
+            let read = strip_for_section_citations(src, syntax);
+            let raw: Vec<&str> = src.lines().collect();
+            for (n, line) in read.lines().enumerate() {
+                let wanted =
+                    raw[n].contains('§') || raw.get(n + 1).is_some_and(|l| l.contains('§'));
+                let expected = if wanted {
+                    full.lines().nth(n).unwrap()
+                } else {
+                    ""
+                };
+                assert_eq!(line, expected, "line {} of {src:?}", n + 1);
+            }
+            assert_eq!(
+                extract_section_citations(&read, &numeric, &[]),
+                extract_section_citations(&full, &numeric, &[]),
+            );
+        }
+    }
+
+    /// A block opened on a line that is not written is still open on the line
+    /// that is: the lines between are read for the state they leave behind.
+    #[test]
+    fn a_block_opened_on_an_unwritten_line_holds_on_the_written_one() {
+        let src = "let a = \"/*\"; /* open\nstill\nmore\ncite §2.1 */ let b = \"§9\";\n";
+        let read = strip_for_section_citations(src, CommentSyntax::Slash);
+        assert_eq!(
+            read.lines().nth(3),
+            strip_to_comments(src, CommentSyntax::Slash).lines().nth(3)
+        );
+        assert_eq!(
+            extract_section_citations(&read, &[], &[]),
+            vec![(4usize, "2.1".to_string())]
+        );
     }
 
     /// Every cite on one line, in order — the id is read up to its terminator,

@@ -71,6 +71,9 @@ tera = { version = "1", default-features = false }
 
 anyhow = "1"
 thiserror = "2"
+# The comment stripper jumps between the bytes its state machine reacts to.
+# Already in the lock through `regex`, so the build gains no crate.
+memchr = "2"
 
 tracing = "0.1"
 
