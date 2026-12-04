@@ -708,8 +708,8 @@ fn words_of(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
         })
 }
 
-/// Word-level jaccard of two [`word_set`]s, each given as its words' ids in
-/// ascending order with no repeats.
+/// Word-level jaccard of two bullets' word sets, the words [`words_of`] reads
+/// numbered by id, each given in ascending order with no repeats.
 fn jaccard(sa: &[usize], sb: &[usize]) -> f64 {
     if sa.is_empty() && sb.is_empty() {
         return 0.0;
