@@ -26,6 +26,7 @@
 //! - `bullet_list_preference` — enumeration pattern detection in run-on paragraphs
 
 use mnemosyne_atomic::AtomicStore;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,6 +295,11 @@ pub fn check_style_atomic(
     ruleset: &[StyleRule],
 ) -> Vec<StyleViolation> {
     let mut out = Vec::new();
+    // A section's body is the same text for every rule that reads it, so it is
+    // synthesized once, the first time a rule needs it, rather than once per
+    // rule. The loop stays rule-major, so violations come out in the order
+    // they always did.
+    let mut bodies: HashMap<&str, String> = HashMap::new();
     for rule in ruleset {
         match rule.scope {
             StyleScope::SectionBody | StyleScope::FullDoc => {
@@ -308,11 +314,13 @@ pub fn check_style_atomic(
                     {
                         continue;
                     }
-                    let body = mnemosyne_atomic::synthesize_section_prose_body(atomic);
+                    let body = bodies
+                        .entry(section_id.as_str())
+                        .or_insert_with(|| mnemosyne_atomic::synthesize_section_prose_body(atomic));
                     check_section_body_rule(
                         doc_label,
                         section_id.as_str(),
-                        &body,
+                        body,
                         None,
                         rule,
                         &mut out,
@@ -476,18 +484,23 @@ fn check_changelog_entry_rule(
         // within this entry, so the pairwise loop compares integers instead of
         // strings. The counts are the same sets' counts, so every score is the
         // same number.
+        // A word is allocated only the first time the entry uses it.
         let mut ids: HashMap<String, usize> = HashMap::new();
         let words: Vec<Vec<usize>> = bullets
             .iter()
             .map(|b| {
-                let mut own: Vec<usize> = word_set(b)
-                    .into_iter()
-                    .map(|w| {
-                        let next = ids.len();
-                        *ids.entry(w).or_insert(next)
+                let mut own: Vec<usize> = words_of(b)
+                    .map(|w| match ids.get(w.as_ref()) {
+                        Some(&id) => id,
+                        None => {
+                            let next = ids.len();
+                            ids.insert(w.into_owned(), next);
+                            next
+                        }
                     })
                     .collect();
                 own.sort_unstable();
+                own.dedup();
                 own
             })
             .collect();
@@ -674,15 +687,25 @@ pub fn effective_sentence_length(sentence: &str) -> usize {
 }
 
 /// The words of `text` for [`jaccard`]: whitespace split + strip punctuation +
-/// lowercase.
-fn word_set(text: &str) -> BTreeSet<String> {
+/// lowercase, each as often as it occurs.
+///
+/// A word that is already lowercase ASCII is borrowed, not copied. Lowercasing
+/// never turns a character into nothing, so testing for an empty word before
+/// lowercasing it drops the same words as testing after; and on ASCII
+/// `to_ascii_lowercase` is `to_lowercase`.
+fn words_of(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
     text.split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
         .filter(|w| !w.is_empty())
-        .collect()
+        .map(|w| {
+            if !w.is_ascii() {
+                Cow::Owned(w.to_lowercase())
+            } else if w.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Owned(w.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(w)
+            }
+        })
 }
 
 /// Word-level jaccard of two [`word_set`]s, each given as its words' ids in
@@ -975,6 +998,16 @@ mod tests {
         assert_eq!(jaccard(&[4, 9], &[4, 9]), 1.0);
         assert_eq!(jaccard(&[], &[]), 0.0);
         assert_eq!(jaccard(&[], &[7]), 0.0);
+    }
+
+    /// Punctuation is trimmed off both ends, every word is lowercased whether
+    /// or not it is ASCII, and a word of punctuation alone is no word.
+    #[test]
+    fn words_are_trimmed_and_lowercased_in_every_script() {
+        let words: Vec<String> = words_of("(Foo), foo; ÄB äb -- 가나. x_Y")
+            .map(Cow::into_owned)
+            .collect();
+        assert_eq!(words, ["foo", "foo", "äb", "äb", "가나", "x_y"]);
     }
 
     #[test]
